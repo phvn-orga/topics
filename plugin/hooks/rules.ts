@@ -2,7 +2,7 @@
 // tool the main thread keeps the register with, what a call of it changes,
 // and the texts the agent and the person read.
 
-import type { Effort, ModelName, Topic, TopicState } from '../types'
+import type { Effort, ModelName, Recovery, Topic, TopicState } from '../types'
 
 export const MODELS: readonly ModelName[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -79,9 +79,6 @@ export const reminder = (topics: readonly Topic[]): string => {
 
 /** The instruction with the open topics' labels: what a compaction or a resume tells again. */
 export const standing = (topics: readonly Topic[]) => `${INSTRUCTION}\n${reminder(topics)}`
-
-/** Why the instruction is told again. */
-export type Recovery = 'compacted' | 'resumed'
 
 export const recoveryText = (why: Recovery, topics: readonly Topic[]) =>
   `${why === 'compacted' ? 'The conversation was just compacted or rewound.' : 'The conversation was resumed.'} What the topics mod told you earlier still holds:\n\n${standing(topics)}`
@@ -178,6 +175,14 @@ export const topicsOrder = (topics: readonly Topic[]): Topic[] => {
 /** A state as a word: what the person reads. */
 export const stateWord = (t: Topic) =>
   t.state === 'awaiting' ? 'awaiting you' : t.state === 'waiting' && t.waitingOn ? `waiting on ${t.waitingOn}` : t.state
+
+/**
+ * How the session entered another conversation, from what `session.load`
+ * bound: a saved one by its id (resumed), rows of the running one copied
+ * into a new one (branched), or none (cleared: a new one).
+ */
+export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'resumed' | 'branched' | 'new' =>
+  e.id !== undefined ? 'resumed' : (e.messages?.length ?? 0) > 0 ? 'branched' : 'new'
 
 /** The prompt a reply to a topic goes out as: the agent knows which topic it answers, and updates it itself. */
 export const replyPrompt = (label: string, text: string) => `Reply about the topic "${label}":\n\n${text.trim()}`

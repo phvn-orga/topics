@@ -1,0 +1,401 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, topicFromSaved } from '../hooks/rules'
+import { topicLineText, topicSteps } from '../hooks/row'
+import type { Topic } from '../types'
+
+const NOW = 1_800_000_000_000
+const TOOL = 'mcp__topics__track_topics'
+
+const topic = (label: string, over: Partial<Topic> = {}): Topic => ({
+  label,
+  state: 'active',
+  history: ['the plan is written'],
+  next: ['build it'],
+  model: 'opus',
+  effort: 'high',
+  updatedAt: NOW - 60_000,
+  ...over,
+})
+const sent = (label: string, over: Record<string, unknown> = {}) => ({ label, state: 'active', done: ['some'], next: ['more'], model: 'sonnet', effort: 'medium', ...over })
+
+// ---- The rules ----
+
+test('the tool replaces a topic by its label, adds a new one last and keeps the others', () => {
+  const prev = [topic('design'), topic('lookup', { state: 'done', next: [] })]
+  const r = applyTopics(prev, { topics: [sent('design', { state: 'waiting', waitingOn: 'CI', done: ['tests pass', 'PR opened'], next: ['merge the PR'], model: 'haiku', effort: 'low' }), sent('bug')] }, NOW)
+  if ('error' in r) throw new Error(r.error)
+  expect(r.topics.map(t => t.label)).toEqual(['design', 'lookup', 'bug'])
+  // The steps done add to the topic's history; what remains replaces the list.
+  expect(r.topics[0]).toEqual({ label: 'design', state: 'waiting', history: ['the plan is written', 'tests pass', 'PR opened'], next: ['merge the PR'], model: 'haiku', effort: 'low', waitingOn: 'CI', updatedAt: NOW })
+})
+
+test('the tool refuses what does not read, saying what, and saves nothing', () => {
+  const prev = [topic('design')]
+  const r = applyTopics(prev, { topics: [sent('ok'), sent('bad', { model: 'gpt', effort: 'extreme' })] }, NOW)
+  expect('error' in r && r.error).toContain('Topic 2 "bad": missing or invalid model (one of haiku, sonnet, opus, fable), effort')
+  expect('error' in applyTopics(prev, { topics: [] }, NOW)).toBe(true)
+})
+
+test('a done topic keeps what was done and loses what remained; the oldest done go first past the limit', () => {
+  const r = applyTopics([], { topics: [sent('design', { state: 'done', next: ['nothing'] })] }, NOW)
+  if ('error' in r) throw new Error(r.error)
+  expect(r.topics[0]).toMatchObject({ state: 'done', history: ['some'], next: [] })
+  const full = [topic('open'), ...Array.from({ length: TOPIC_KEEP - 1 }, (_, i) => topic(`d${i}`, { state: 'done' }))]
+  const more = applyTopics(full, { topics: [sent('new')] }, NOW)
+  if ('error' in more) throw new Error(more.error)
+  expect(more.topics).toHaveLength(TOPIC_KEEP)
+  expect(more.topics.map(t => t.label)).toContain('open')
+  expect(more.topics.map(t => t.label)).not.toContain('d0')
+})
+
+test('a topic keeps its latest steps done, up to the limit', () => {
+  const long = topic('design', { history: Array.from({ length: HISTORY_KEEP }, (_, i) => `step ${i}`) })
+  const r = applyTopics([long], { topics: [sent('design', { done: ['last'] })] }, NOW)
+  if ('error' in r) throw new Error(r.error)
+  expect(r.topics[0]?.history).toHaveLength(HISTORY_KEEP)
+  expect(r.topics[0]?.history.at(-1)).toBe('last')
+  expect(r.topics[0]?.history[0]).toBe('step 1')
+})
+
+test('a topic sent with remove leaves the register; an unknown one is refused', () => {
+  const r = applyTopics([topic('design'), topic('fake')], { topics: [{ label: 'fake', remove: true }] }, NOW)
+  if ('error' in r) throw new Error(r.error)
+  expect(r.topics.map(t => t.label)).toEqual(['design'])
+  expect('error' in applyTopics([topic('design')], { topics: [{ label: 'nope', remove: true }] }, NOW)).toBe(true)
+})
+
+test('a saved topic reads back, and what does not read as one is dropped', () => {
+  expect(topicFromSaved(topic('design'))).toEqual(topic('design'))
+  expect(topicFromSaved({ label: 'x', state: 'active', history: [], next: [], model: 'gpt', effort: 'high', updatedAt: 1 })).toBeNull()
+  expect(topicFromSaved('design')).toBeNull()
+})
+
+test('a topic reads as a task list: the step under way, what remains, then its history ticked', () => {
+  const steps = topicSteps(topic('design', { history: ['plan written'], next: ['build it', 'test it'] }))
+  expect(steps.map(x => `${x.mark} ${x.text}`)).toEqual(['◼ build it', '◻ test it', '✔ plan written'])
+  expect(topicSteps(topic('design', { state: 'awaiting', history: [], next: ['choose'] }))[0]?.mark).toBe('◻')
+})
+
+test('the closed line names the topic last changed, what remains of it and how many others are open', () => {
+  const line = topicLineText([topic('design', { updatedAt: NOW - 1000 }), topic('PR #58', { state: 'waiting', waitingOn: 'CI', next: ['merge it'], updatedAt: NOW }), topic('old', { state: 'done' })])
+  expect(`${line?.label}${line?.rest}`).toBe('PR #58 · waiting on CI: merge it · +1 open')
+  expect(topicLineText([])).toBeNull()
+})
+
+test('a reply names the topic it answers', () => {
+  expect(replyPrompt('Cache layer design', '  take option B \n')).toBe('Reply about the topic "Cache layer design":\n\ntake option B')
+})
+
+// ---- The hooks ----
+
+// Stands for the engine beneath the mod: the session's id, the main thread's
+// next request as `count` messages, a store in memory, the bottoms of the
+// events the tests raise, and the prompts the mod sends.
+const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
+  // `rows`: the conversation's rows, each uuid led by `era`, which a compaction or another conversation changes.
+  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[] }
+  const submitted: { text: string; asUser?: boolean }[] = []
+  const store: Record<string, unknown> = { ...opts.store }
+  const session = mock.session(on)
+  on('store.get', (_: any, e: any) => ({ value: store[e.key] }) as any)
+  on('store.set', (_: any, e: any) => ((store[e.key] = e.value), { value: undefined }) as any)
+  on('store.keys', () => ({ value: Object.keys(store) }) as any)
+  on('store.delete', (_: any, e: any) => (delete store[e.key], { value: undefined }) as any)
+  // What the mod publishes, as another mod reads it.
+  on('state.set', { plugin: 'topics', key: 'register' }, (_: any, e: any, next: any) => ((at.register = e.value), next(e)))
+  on('clock.now', () => ({ value: NOW }))
+  on('session.id', () => ({ value: at.id }) as any)
+  // The conversation's rows: a ranged read gives each its uuid; reading on from a row gone is refused.
+  on('session.messages', (_: any, e: any) => {
+    if (e.as === 'api') return { value: Array.from({ length: at.count }, () => ({ role: 'user', content: [{ type: 'text', text: 'x' }] })) } as any
+    if (e.after !== undefined) return (e.after.startsWith(`${at.era}-`) ? { value: [] } : { value: { deny: 'no such row' } }) as any
+    const n = Math.min(e.last ?? 4096, 4096, at.rows)
+    return { value: Array.from({ length: n }, (_, i) => ({ role: 'user', text: 'x', toolUses: [], uuid: `${at.era}-r${at.rows - n + i}` })) } as any
+  })
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('session.compact', (_: any, e: any) => ({ messages: e.messages }) as any)
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }) as any)
+  on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__topics__${e.name}` } }) as any)
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('prompt.submit', (_: any, e: any) => (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
+  on('ui.focus', () => ({}) as any)
+  // The rows the mod told the main thread, as text.
+  const told = () => session.appended().map(r => (r.message.content[0] as unknown as { text: string }).text)
+  // A compaction: its summary is the conversation's first message now.
+  let compactions = 0
+  const compact = () => {
+    compactions += 1
+    at.era = `summary-${compactions}`
+    at.rows = 1
+  }
+  return { at, submitted, told, store, compact }
+}
+
+const start = ($: any) => $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true } as any)
+const prompt = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as any)
+const track = ($: any, topics: object[], agentId?: string) => $.tool.call({ tool: TOOL, topics, ...(agentId ? { agentId } : {}) } as any)
+// A turn starting, the main thread's or a subagent's.
+const turn = ($: any, agentId?: string) => $.turn.start({ text: 'go', turnId: 't1', ...(agentId ? { agentId } : {}) } as any)
+// A compaction's transcript: it leaves one message at least.
+const COMPACTED = [{ role: 'user', text: 'summary', toolUses: [] }]
+
+test('the main thread saves its topics through the tool, and a subagent is refused', async ($, on) => {
+  const { at } = engine(on)
+  await start($)
+  const r: any = await track($, [sent('design', { state: 'done' })])
+  expect(JSON.stringify(r)).toContain('Topics saved. No topic is open.')
+  expect(at.register).toMatchObject([{ label: 'design', state: 'done', updatedAt: NOW }])
+  const refused: any = await track($, [sent('x')], 'a1')
+  expect(JSON.stringify(refused)).toContain('subagent')
+  expect(at.register).toHaveLength(1)
+})
+
+test("the tool's answer names the open topics exactly", async ($, on) => {
+  engine(on)
+  await start($)
+  const r: any = await track($, [sent('Cache layer design', { state: 'awaiting' })])
+  expect(JSON.stringify(r)).toContain('Open topics (reuse these labels exactly): \\"Cache layer design\\" (awaiting).')
+})
+
+test('the main thread is told once to keep its topics, at its first prompt', async ($, on) => {
+  const { told } = engine(on)
+  await start($)
+  expect(told()).toEqual([])
+  await prompt($, 'start the design')
+  await $.turn.start({ text: 'start the design', turnId: 't1' } as any)
+  await prompt($, 'go on')
+  expect(told()).toEqual([INSTRUCTION])
+})
+
+test('the register is saved under the conversation it belongs to', async ($, on) => {
+  const { store } = engine(on)
+  await start($)
+  await track($, [sent('Cache layer design')])
+  expect(store['register:s1']).toMatchObject({ topics: [{ label: 'Cache layer design' }], at: NOW })
+})
+
+// session.load answers an id only core mints: the kit cannot raise it, so its rule is checked alone.
+test('a load of an id resumes, of rows (a branch, or a rewind with its id) continues, of none clears', () => {
+  expect(entered({ id: 's1' })).toBe('resumed')
+  expect(entered({ id: 's1', messages: [{}] })).toBe('continued')
+  expect(entered({ messages: [{}] })).toBe('continued')
+  expect(entered({ messages: [] })).toBe('new')
+  expect(entered({})).toBe('new')
+})
+
+test('a process started on a conversation with rows finds its saved register and tells the instruction again', async ($, on) => {
+  const { at, told } = engine(on, { store: { 'register:s1': { topics: [topic('design')], at: NOW } } })
+  at.count = 12
+  await start($)
+  expect(at.register.map(t => t.label)).toEqual(['design'])
+  await prompt($, 'go on')
+  expect(told()).toHaveLength(1)
+  expect(told()[0]).toContain('resumed')
+})
+
+test('registers untouched for 30 days are purged at the start', async ($, on) => {
+  const { store } = engine(on, { store: { 'register:old': { topics: [], at: NOW - KEEP_MS - 1 }, 'register:recent': { topics: [], at: NOW - 1000 }, other: 1 } })
+  await start($)
+  expect(Object.keys(store).sort()).toEqual(['other', 'register:recent'])
+})
+
+const turnEnd = ($: any, agentId?: string) => $.turn.complete({ turnId: 't1', answer: 'done', ...(agentId ? { agentId } : {}) } as any)
+
+test('after a compaction event the instruction is told again once, and the history comparison does not tell it a second time', async ($, on) => {
+  const { told, compact } = engine(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }) as any)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  expect(told()).toEqual([INSTRUCTION])
+  // A subagent's and a precomputed compaction are none of the main thread's.
+  await $.session.compact({ trigger: 'precompute', messages: COMPACTED } as any)
+  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: COMPACTED } as any)
+  await turn($)
+  expect(told()).toHaveLength(1)
+  await $.session.compact({ trigger: 'auto', messages: COMPACTED } as any)
+  compact()
+  await turn($)
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('The conversation was just compacted or rewound.')
+  expect(told()[1]).toContain('"design" (active)')
+  await turnEnd($)
+  await prompt($, 'go on')
+  expect(told()).toHaveLength(2)
+})
+
+test('without the event, the first message gone under the same id tells the instruction again once, at the end of the turn compacted', async ($, on) => {
+  const { told, compact } = engine(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }) as any)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  compact()
+  // A subagent's turn compares nothing.
+  await turnEnd($, 'a1')
+  expect(told()).toHaveLength(1)
+  await turnEnd($)
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('compacted')
+  expect(told()[1]).toContain('"design" (active)')
+  await prompt($, 'more')
+  await turnEnd($)
+  expect(told()).toHaveLength(2)
+})
+
+test('without the event, a compaction between turns is caught at the next prompt', async ($, on) => {
+  const { told, compact } = engine(on)
+  await start($)
+  await prompt($, 'start')
+  compact()
+  await prompt($, 'go on')
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('compacted')
+})
+
+test('another session id with another first message is another conversation, not a compaction', async ($, on) => {
+  const { at, told } = engine(on)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  // A /clear: another id, another first message.
+  at.id = 's2'
+  at.era = 'e-s2'
+  await prompt($, 'something else')
+  expect(told()).toEqual([INSTRUCTION, INSTRUCTION])
+  expect(at.register).toEqual([])
+})
+
+test('a conversation longer than the 4096 rows a read returns is not taken for compacted', async ($, on) => {
+  const { at, told } = engine(on)
+  at.rows = 5000
+  await start($)
+  await prompt($, 'start')
+  at.rows = 5003
+  await prompt($, 'go on')
+  at.rows = 5010
+  await prompt($, 'more')
+  expect(told().filter(t => t.includes('compacted'))).toEqual([])
+})
+
+test('a conversation never told is told the instruction itself, not a recovery', async ($, on) => {
+  const { at, told } = engine(on)
+  await start($)
+  at.count = 40
+  await prompt($, 'start')
+  expect(told()).toEqual([INSTRUCTION])
+})
+
+test('two tool calls at once leave both topics in the store', async ($, on) => {
+  const { store } = engine(on)
+  await start($)
+  await Promise.all([track($, [sent('a')]), track($, [sent('b')])])
+  expect(((store['register:s1'] as any).topics as Topic[]).map(t => t.label).sort()).toEqual(['a', 'b'])
+})
+
+test('/topics prints the register', async ($, on) => {
+  const { at } = engine(on)
+  await start($)
+  const empty: any = await $.command.run({ command: 'topics', args: '' } as any)
+  expect(empty).toMatchObject({ text: 'No topic recorded yet in this conversation.', isTextDisplayOnly: true })
+  await track($, [sent('design', { done: ['plan'], next: ['build', 'test'] })])
+  const r: any = await $.command.run({ command: 'topics', args: '' } as any)
+  expect(r.text).toBe(registerText(at.register))
+  expect(r.text).toContain('design · active · sonnet medium')
+  expect(r.text).toContain('◼ build')
+})
+
+// ---- The band row ----
+
+const ROW = {
+  plugin: 'topics',
+  component: 'AbovePrompt',
+  surface: 'terminal',
+  requestId: 'band',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 100, scroll: { offset: 0, bodyRows: 19 }, view: {} },
+} as any
+
+const seed = async ($: any) => {
+  await track($, [sent('design', { done: ['plan written'], next: ['build it'] })])
+  await track($, [sent('finished-topic', { state: 'done', done: ['a', 'b'], next: [] })])
+  await track($, [sent('PR #58', { state: 'waiting', waitingOn: 'CI', done: [], next: ['merge it'], model: 'haiku', effort: 'low' })])
+}
+
+test('with no topic the row draws nothing of its own', async ($, on) => {
+  engine(on)
+  await start($)
+  const b = await $.ui.mount(ROW)
+  expect(await b.find({ type: 'Button' } as any)).toBeUndefined()
+  await b.unmount()
+})
+
+test('closed, the row shows the topic last changed; opened, the list, open topics first, done ones folded', async ($, on) => {
+  engine(on)
+  await start($)
+  await seed($)
+  const b = await $.ui.mount(ROW)
+  expect((await b.find({ type: 'Button', key: 'topics-open' } as any))?.text).toContain('PR #58 · waiting on CI: merge it · +1 open')
+  await b.press({ key: 'topics-open' } as any)
+  const text = JSON.stringify(await b.drawn())
+  expect(text).toContain('merge it')
+  expect(text).toContain('plan written')
+  expect(text).toContain('Haiku · low')
+  expect(text.indexOf('design')).toBeLessThan(text.indexOf('finished-topic'))
+  // Folded, the done topic shows its count, not its steps.
+  expect(text).toContain('done · 2 done')
+  expect(text).not.toContain('"a"')
+  // A done topic takes no reply.
+  expect(await b.find({ type: 'Button', key: 'topic-reply-finished-topic' } as any)).toBeUndefined()
+  await b.press({ key: 'topic-fold-finished-topic' } as any)
+  await b.press({ key: 'topic-fold-design' } as any)
+  const after = JSON.stringify(await b.drawn())
+  expect(after).toContain('"a"')
+  expect(after).not.toContain('plan written')
+  await b.press({ key: 'topics-close' } as any)
+  expect(await b.find({ type: 'Button', key: 'topics-open' } as any)).toBeDefined()
+  await b.unmount()
+})
+
+test('a list taller than the band is drawn whole, for the engine to scroll', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 0; i < 6; i++) await track($, [sent(`topic-${i}`, { done: [], next: Array.from({ length: 6 }, (_, j) => `step ${i}.${j}`) })])
+  const b = await $.ui.mount({ ...ROW, props: { ...ROW.props, maxRows: 8, scroll: { offset: 0, bodyRows: 7 } } })
+  await b.press({ key: 'topics-open' } as any)
+  const text = JSON.stringify(await b.drawn())
+  expect(text).toContain('step 0.0')
+  expect(text).toContain('step 5.5')
+  await b.unmount()
+})
+
+test('a reply goes out as the person\'s prompt naming the topic, and the input closes', async ($, on) => {
+  const { at, submitted } = engine(on)
+  await start($)
+  await seed($)
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
+  await b.press({ key: 'topic-reply-design' } as any)
+  expect(await b.find({ type: 'Input', key: 'topic-reply-input' } as any)).toBeDefined()
+  await b.input({ key: 'topic-reply-input', text: 'take option B' } as any)
+  expect(submitted).toEqual([{ text: replyPrompt('design', 'take option B'), asUser: true }])
+  expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
+  // The mod changes nothing of the topic itself.
+  expect(at.register.find(t => t.label === 'design')?.state).toBe('active')
+  await b.unmount()
+})
+
+// Esc raises ui.key, which a test's $ cannot raise: the empty reply alone is covered.
+test('an empty reply cancels it, sending nothing', async ($, on) => {
+  const { submitted } = engine(on)
+  await start($)
+  await seed($)
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-reply-design' } as any)
+  await b.input({ key: 'topic-reply-input', text: '   ' } as any)
+  expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
+  expect(submitted).toEqual([])
+  await b.unmount()
+})

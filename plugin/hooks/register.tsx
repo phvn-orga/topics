@@ -1,0 +1,298 @@
+// The topics mod: the main thread keeps a register of the conversation's
+// topics with a tool of the mod (rules.ts), the register is published in the
+// mod's state for whoever reads it (auto-model, the Orca companion), saved per
+// conversation for a resume, and drawn as a band row (row.tsx) from which the
+// person replies to a topic. The mod never changes a topic itself: a reply
+// goes out as a prompt naming the topic, and the agent updates it with the
+// tool, so it knows of every change.
+//
+// The instruction to keep the register is told once per conversation, and
+// again after a compaction or at a resume, which summarize away or predate the
+// row that told it.
+
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
+import { REPLY_INPUT, drawLine, drawList, isFolded } from './row'
+import type { Recovery, Topic, TopicsConversation, TopicsView } from '../types'
+
+type $ = EngineInterface
+
+// Plain, with no shape tag: other mods read it as it is.
+const registerState = atom({ plugin: 'topics', key: 'register' } as const, [] as Topic[])
+// Change a tag when its value's fields change: a value an earlier version stored outlives a reload.
+const VIEW: TopicsView = { isOpen: false, folded: {}, replyTo: null }
+const viewState = atom({ plugin: 'topics', key: 'view' } as const, VIEW, { shape: 'view-1' })
+const NONE: TopicsConversation = { id: null, isTold: false, retell: null, head: null }
+const conversationState = atom({ plugin: 'topics', key: 'conversation' } as const, NONE, { shape: 'conversation-3' })
+
+// The tool's full name, as TOOL.name gives it under this plugin: a matcher takes a literal.
+const TOOL_FULL_NAME = 'mcp__topics__track_topics'
+
+// ---- Telling the main thread ----
+
+/** A row the agent reads and the person does not see; `deny` when the engine did not take it. */
+function tell($: $, text: string) {
+  return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+}
+
+async function hasRows($: $) {
+  return (await $.session.messages({ as: 'api', last: 1 })).length > 0
+}
+
+// The oldest row a read returns, by its uuid; null for none. A read stops at
+// the 4096 newest, so on a longer conversation that is not its first row:
+// any row as old does, since a compaction takes it too.
+async function headRow($: $): Promise<string | null> {
+  const rows = await $.session.messages({ last: 4096 })
+  return Array.isArray(rows) ? (rows[0]?.uuid ?? null) : null
+}
+
+// The fallback for accounts where a built-in plugin withholds session.compact:
+// the history compared with the one last seen, at the main thread's prompt and
+// at the end of its turns. Under another session id it is another
+// conversation (a /clear, a resume or a branch whose session.load this mod
+// missed), entered as such, never taken for a compaction. Under the same id, a
+// compaction summarizes the oldest rows, so the head row last seen is gone and
+// the engine refuses to read on from it; a rewind past it too. The row that
+// told the instruction went with it. A conversation never told is told the
+// instruction itself, at its first step.
+async function noticeCompaction($: $) {
+  const id = await $.session.id()
+  if ((await read($, conversationState)).id !== id) await enter($, id, (await load($, id).catch(() => null)) ? 'resumed' : 'new')
+  const last = (await read($, conversationState)).head
+  const isGone = last !== null && !Array.isArray(await $.session.messages({ after: last }))
+  if (last !== null && !isGone) return
+  const head = await headRow($)
+  await update($, conversationState, c => ({
+    ...c,
+    head,
+    retell: c.retell ?? (isGone && c.isTold ? 'compacted' : null),
+  }))
+}
+
+// What is owed to the main thread, at one of its steps: the instruction told
+// again after a compaction or at a resume, else told for the first time. The
+// claim is written first, so two steps racing tell it once; the head after
+// telling is recorded, so the comparison does not take the compaction just
+// told for another.
+async function tellOwed($: $) {
+  let owed: { why: Recovery | null } | null = null
+  await update($, conversationState, c => {
+    owed = c.retell !== null ? { why: c.retell } : !c.isTold ? { why: null } : null
+    return owed ? { ...c, isTold: true, retell: null } : c
+  })
+  const o = owed as { why: Recovery | null } | null
+  if (!o) return
+  const text = o.why === null ? INSTRUCTION : recoveryText(o.why, await read($, registerState))
+  if ((await tell($, text)).deny !== undefined) {
+    await update($, conversationState, c => (o.why === null ? { ...c, isTold: false } : { ...c, retell: c.retell ?? o.why }))
+    return
+  }
+  const head = await headRow($)
+  await update($, conversationState, c => ({ ...c, head }))
+}
+
+// A main-thread step: the history compared where it is, then what is owed told. Never throws.
+async function mainStep($: $, isComparing: boolean) {
+  try {
+    if (isComparing) await noticeCompaction($)
+    await tellOwed($)
+  } catch {}
+}
+
+// ---- Store: each conversation's register, under its session id, so a resume finds it ----
+
+const PREFIX = 'register:'
+
+// Saves one after another, each of what the state holds when it runs: two
+// calls at once never leave the store with the earlier one's register.
+let saving: Promise<void> = Promise.resolve()
+
+// A failed write costs the register a resume, never the call under way.
+async function saveNow($: $) {
+  const run = saving.then(async () => {
+    try {
+      await $.store.set(`${PREFIX}${await $.session.id()}`, { topics: await read($, registerState), at: await $.clock.now() })
+    } catch {}
+  })
+  saving = run
+  await run
+}
+
+async function load($: $, id: string): Promise<Topic[] | null> {
+  const saved = (await $.store.get(`${PREFIX}${id}`)) as { topics?: unknown } | undefined
+  return Array.isArray(saved?.topics) ? saved.topics.map(topicFromSaved).filter((t): t is Topic => t !== null) : null
+}
+
+// Registers of conversations untouched for KEEP_MS go.
+async function purge($: $) {
+  const now = await $.clock.now()
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith(PREFIX)) continue
+    const saved = (await $.store.get(key)) as { at?: unknown } | undefined
+    if (!saved || typeof saved.at !== 'number' || now - saved.at > KEEP_MS) await $.store.delete(key)
+  }
+}
+
+// ---- Conversations ----
+
+// The session entered conversation `id`: new (nothing told yet), resumed (its
+// saved register back, the instruction told again) or continued (a branch or
+// a rewind: the register and what was told go on with the rows it carried).
+async function enter($: $, id: string, how: 'new' | 'resumed' | 'continued') {
+  if (how === 'continued') {
+    await update($, conversationState, c => ({ ...c, id }))
+    await saveNow($)
+    return
+  }
+  const saved = how === 'resumed' ? await load($, id).catch(() => null) : null
+  await update($, registerState, () => saved ?? [])
+  await update($, viewState, () => VIEW)
+  await update($, conversationState, () => ({ id, isTold: how === 'resumed', retell: how === 'resumed' ? ('resumed' as const) : null, head: null }))
+}
+
+// At the session's start, and again at a hot reload, which keeps the state:
+// only a conversation the state does not hold yet is entered, as resumed when
+// it already has rows (`--resume`, `--continue`).
+async function start($: $) {
+  // A conversation that does not read costs the register, never the command and the tool below.
+  try {
+    const id = await $.session.id()
+    if ((await read($, conversationState)).id !== id) await enter($, id, (await hasRows($)) ? 'resumed' : 'new')
+  } catch {}
+  void purge($).catch(() => undefined)
+  await $.command.register({ name: 'topics', description: "Prints this conversation's register of topics" })
+  await $.tool.register({ ...TOOL, isDeferred: false })
+}
+
+// A /clear, a resume or a branch binds another session id; a rewind
+// usually keeps it, and the history's comparison tells the instruction again.
+async function afterLoad($: $, e: { id?: string; messages?: readonly unknown[] }, id: string) {
+  if ((await read($, conversationState)).id === id) return
+  await enter($, id, entered(e))
+}
+
+// ---- The tool ----
+
+// The main thread's call: the register updated and saved, or why not. Its
+// answer lists the open topics' labels, so the next call reuses them exactly.
+async function onTool($: $, input: unknown, agentId: string | undefined) {
+  if (agentId !== undefined) return { deny: `${TOOL.name} is the main thread's: a subagent does not keep topics.` }
+  const now = await $.clock.now()
+  let error: string | null = null
+  let saved: Topic[] = []
+  await update($, registerState, topics => {
+    // Run again on a version miss: only the last run's outcome answers.
+    error = null
+    const r = applyTopics(topics, input, now)
+    if ('error' in r) {
+      error = r.error
+      return topics
+    }
+    saved = r.topics
+    return r.topics
+  })
+  if (error !== null) return { deny: error }
+  await saveNow($)
+  return { result: `Topics saved. ${reminder(saved)}` }
+}
+
+// ---- The band row's acts ----
+
+async function toggle($: $) {
+  await update($, viewState, v => ({ ...v, isOpen: !v.isOpen, replyTo: null }))
+}
+
+async function fold($: $, label: string) {
+  const t = (await read($, registerState)).find(x => x.label === label)
+  if (!t) return
+  await update($, viewState, v => ({ ...v, folded: { ...v.folded, [label]: !isFolded(t, v.folded) } }))
+}
+
+// The input opens under the topic and takes the band's keys: the ring may
+// stand on the reply button the person pressed, where autoFocus alone leaves it.
+async function openReply($: $, label: string, requestId: string) {
+  await update($, viewState, v => ({ ...v, replyTo: label }))
+  await $.ui.focus({ requestId, key: REPLY_INPUT }).catch(() => undefined)
+}
+
+async function closeReply($: $) {
+  await update($, viewState, v => (v.replyTo === null ? v : { ...v, replyTo: null }))
+}
+
+// The person's words, sent as their own, naming the topic: the agent updates it with the tool.
+async function sendReply($: $, label: string, text: string) {
+  await closeReply($)
+  if (!text.trim()) return
+  await $.prompt.submit({ text: replyPrompt(label, text), asUser: true, consent: 'Replied to a topic from the band' })
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await start($).catch(() => undefined)
+    return next(e)
+  })
+
+  on('session.load', async ($, e, next) => {
+    const r = await next(e)
+    if (r.id !== undefined) await afterLoad($, e, r.id).catch(() => undefined)
+    return r
+  })
+
+  // The real compaction, where the engine hands it to this mod: the
+  // instruction is owed at the main thread's next step.
+  on('session.compact', async ($, e, next) => {
+    const r = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && r.skip === undefined) {
+      await update($, conversationState, c => ({ ...c, retell: c.retell ?? 'compacted' })).catch(() => undefined)
+    }
+    return r
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    await mainStep($, true)
+    return next(e)
+  })
+
+  // What the event owes is told at the turn's start; the history is compared at its end.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) await mainStep($, false)
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) await mainStep($, true)
+    return result
+  })
+
+  on('tool.run', { tool: TOOL_FULL_NAME }, async ($, e) => onTool($, e, (e as { agentId?: string }).agentId)).catch(() => ({
+    deny: `The topics mod failed while saving the topics; call ${TOOL.name} again.`,
+  }))
+
+  on('command.run', { command: 'topics' }, async ($, e) => ({ text: registerText(await read($, registerState)), isTextDisplayOnly: true as const }))
+
+  // Esc in the reply input cancels it; the key goes on and hands the keys back to the prompt.
+  on('ui.key', { component: 'AbovePrompt', key: 'escape' }, async ($, e, next) => {
+    await closeReply($).catch(() => undefined)
+    return next(e)
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.plugin !== 'topics' || e.props.hasSurvey) return next(e)
+    const topics = await read($, registerState)
+    if (topics.length === 0) return next(e)
+    const els = $.ui.resolve(e)
+    const cols = e.props.bodyColumns
+    const v = await read($, viewState)
+    if (!v.isOpen) return drawLine(els, topics, cols, () => void toggle($)) ?? next(e)
+    return drawList(els, topics, v, cols, {
+      close: () => void toggle($),
+      fold: label => void fold($, label),
+      reply: label => void openReply($, label, e.requestId),
+      send: (label, text) => void sendReply($, label, text),
+    })
+  })
+}

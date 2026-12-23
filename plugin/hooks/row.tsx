@@ -1,0 +1,173 @@
+// The band row: closed, the topic last changed on one line, a click opening
+// the list; open, the whole register in a frame, open topics first, each with
+// its steps as Claude Code draws a task list. A click on a topic's heading
+// folds it; an open topic has a reply button, which opens an input under its
+// heading. The row is drawn whole: when it is taller than the band's room,
+// the engine scrolls it in its own window.
+
+import { isOpen, latestTopic, stateWord, topicsOrder } from './rules'
+import type { Topic, TopicsView } from '../types'
+
+type Elements = { Box: any; Text: any; Button: any; Input: any }
+
+const INK = '#e6e6e6'
+const DIM = '#7f848e'
+const FRAME = '#8b929e'
+const YELLOW = '#e5c07b'
+const PILL = '#3e4451'
+// The accent of Claude Code's own dot before a heading.
+const BULLET = '#e5935a'
+
+/** The key of the reply input: one at a time, under the topic it answers. */
+export const REPLY_INPUT = 'topic-reply-input'
+
+// A topic's state as a mark and a color: open ones in the accent, a wait in yellow, done set back.
+const STATE_MARK: Record<Topic['state'], { mark: string; color: string }> = {
+  active: { mark: '◆', color: BULLET },
+  awaiting: { mark: '◇', color: YELLOW },
+  waiting: { mark: '◇', color: YELLOW },
+  done: { mark: '✓', color: DIM },
+}
+
+const capital = (s: string) => `${s[0]?.toUpperCase() ?? ''}${s.slice(1)}`
+
+/** The closed row's line: the topic last changed, what remains of it, and how many others are open. */
+export const topicLineText = (topics: readonly Topic[]): { mark: string; color: string; label: string; rest: string } | null => {
+  const latest = latestTopic(topics)
+  if (!latest) return null
+  const s = STATE_MARK[latest.state]
+  const detail = latest.next[0] ? `${stateWord(latest)}: ${latest.next[0]}` : stateWord(latest)
+  const others = topics.filter(t => t !== latest && isOpen(t)).length
+  return { mark: s.mark, color: s.color, label: latest.label, rest: ` · ${detail}${others > 0 ? ` · +${others} open` : ''}` }
+}
+
+// A step as Claude Code draws its task list: done ticked and struck through,
+// the step under way filled, the ones after it hollow.
+const STEP = { done: '✔', current: '◼', pending: '◻' }
+
+/** A topic's steps, in order: what remains, the first of it under way while the topic is active, then its history. */
+export const topicSteps = (t: Topic): { mark: string; text: string; kind: 'done' | 'current' | 'pending' }[] => [
+  ...t.next.map((text, i) =>
+    i === 0 && t.state === 'active' ? { mark: STEP.current, text, kind: 'current' as const } : { mark: STEP.pending, text, kind: 'pending' as const },
+  ),
+  ...t.history.map(text => ({ mark: STEP.done, text, kind: 'done' as const })),
+]
+
+/** Whether a topic shows folded, on its heading's line alone: as the person set it, else done ones folded. */
+export const isFolded = (t: Topic, folded: Readonly<Record<string, boolean>>) => folded[t.label] ?? t.state === 'done'
+
+/** A folded topic's summary, after its heading: the next step and how many are done. */
+export const foldedSummary = (t: Topic) =>
+  [t.next[0] ? `next: ${t.next[0]}${t.next.length > 1 ? ` (+${t.next.length - 1})` : ''}` : null, t.history.length > 0 ? `${t.history.length} done` : null]
+    .filter(Boolean)
+    .join(' · ')
+
+/** The closed row: the topic last changed, on one line; a click opens the list. */
+export const drawLine = ({ Box, Text, Button }: Elements, topics: readonly Topic[], cols: number, open: () => void) => {
+  const t = topicLineText(topics)
+  if (!t) return null
+  return (
+    // The mark in its own column, so that a wrapped line keeps its indent.
+    <Box flexDirection="row" width={cols}>
+      <Box flexShrink={0} width={2}>
+        <Text color={t.color}>{t.mark}</Text>
+      </Box>
+      <Box flexGrow={1} flexShrink={1}>
+        <Button key="topics-open" plain onPress={open}>
+          <Text wrap="wrap">
+            <Text bold color={INK}>
+              {t.label}
+            </Text>
+            <Text color={DIM}>{t.rest}</Text>
+          </Text>
+        </Button>
+      </Box>
+    </Box>
+  )
+}
+
+export type ListActs = {
+  close: () => void
+  fold: (label: string) => void
+  reply: (label: string) => void
+  send: (label: string, text: string) => void
+}
+
+const drawStep = ({ Box, Text }: Elements, step: ReturnType<typeof topicSteps>[number], key: string) => (
+  <Box key={key} flexDirection="row">
+    <Box flexShrink={0} width={5}>
+      <Text color={step.kind === 'done' ? DIM : step.kind === 'current' ? BULLET : INK}>{`  ${step.mark} `}</Text>
+    </Box>
+    <Box flexGrow={1} flexShrink={1}>
+      <Text wrap="wrap" color={step.kind === 'done' ? DIM : INK} strikethrough={step.kind === 'done'} bold={step.kind === 'current'}>
+        {step.text}
+      </Text>
+    </Box>
+  </Box>
+)
+
+const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, act: ListActs) => {
+  const { Box, Text, Button, Input } = els
+  const s = STATE_MARK[t.state]
+  const isDone = !isOpen(t)
+  const isFoldedNow = isFolded(t, view.folded)
+  const summary = isFoldedNow ? foldedSummary(t) : ''
+  return (
+    <Box key={`topic-${t.label}`} flexDirection="column" marginTop={isFirst ? 0 : 1}>
+      <Box flexDirection="row">
+        <Box flexShrink={0} width={2}>
+          <Text color={s.color}>{s.mark}</Text>
+        </Box>
+        <Box flexGrow={1} flexShrink={1} flexDirection="row" flexWrap="wrap">
+          {/* Title and level in the Button, so the pointer inverts them as one; the state stays outside it, dim. */}
+          <Button key={`topic-fold-${t.label}`} plain dimColor={isDone} onPress={() => act.fold(t.label)}>
+            <Text bold={!isDone} color={isDone ? DIM : INK}>
+              {isDone ? t.label : `${t.label} `}
+            </Text>
+            {!isDone && <Text backgroundColor={PILL} color={INK}>{` ${capital(t.model)} · ${t.effort} `}</Text>}
+          </Button>
+          <Text color={DIM}>{` ${stateWord(t)}${summary ? ` · ${summary}` : ''}`}</Text>
+          {!isDone && <Text> </Text>}
+          {!isDone && (
+            <Button key={`topic-reply-${t.label}`} plain dimColor onPress={() => act.reply(t.label)}>
+              ↩ reply
+            </Button>
+          )}
+        </Box>
+      </Box>
+      {view.replyTo === t.label && (
+        <Box paddingLeft={2}>
+          <Input key={REPLY_INPUT} autoFocus placeholder="Your reply (Esc or empty to cancel)" submitLabel="send" onSubmit={(v: string) => act.send(t.label, v)} />
+        </Box>
+      )}
+      {!isFoldedNow && topicSteps(t).map((step, i) => drawStep(els, step, `topic-${t.label}-step-${i}`))}
+    </Box>
+  )
+}
+
+/**
+ * The whole register in a frame under its heading, open topics first, then
+ * done ones; its ✕ closes it. No window of its own: past the band's room the
+ * engine scrolls it.
+ */
+export const drawList = (els: Elements, topics: readonly Topic[], view: TopicsView, cols: number, act: ListActs) => {
+  const { Box, Text, Button } = els
+  return (
+    <Box flexDirection="column" width={cols} borderStyle="round" borderColor={FRAME} paddingX={1}>
+      <Box flexDirection="row" justifyContent="space-between">
+        <Text>
+          <Text color={BULLET}>● </Text>
+          <Text bold color={INK}>
+            Topics
+          </Text>
+        </Text>
+        <Button key="topics-close" plain role="dismiss" onPress={act.close}>
+          <Text color={DIM}>✕</Text>
+        </Button>
+      </Box>
+      <Box flexDirection="column" marginTop={1}>
+        {topicsOrder(topics).map((t, i) => drawTopic(els, t, view, i === 0, act))}
+      </Box>
+    </Box>
+  )
+}

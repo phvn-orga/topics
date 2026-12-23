@@ -93,7 +93,8 @@ test('a reply names the topic it answers', () => {
 // next request as `count` messages, a store in memory, the bottoms of the
 // events the tests raise, and the prompts the mod sends.
 const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
-  const at = { id: 's1', count: 0, head: 'h0', register: [] as Topic[] }
+  // `rows`: the conversation's rows, each uuid led by `era`, which a compaction or another conversation changes.
+  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[] }
   const submitted: { text: string; asUser?: boolean }[] = []
   const store: Record<string, unknown> = { ...opts.store }
   const session = mock.session(on)
@@ -105,10 +106,12 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('state.set', { plugin: 'topics', key: 'register' }, (_: any, e: any, next: any) => ((at.register = e.value), next(e)))
   on('clock.now', () => ({ value: NOW }))
   on('session.id', () => ({ value: at.id }) as any)
-  // The conversation's rows: `count` of them past its first, whose handle is `head`.
+  // The conversation's rows: a ranged read gives each its uuid; reading on from a row gone is refused.
   on('session.messages', (_: any, e: any) => {
     if (e.as === 'api') return { value: Array.from({ length: at.count }, () => ({ role: 'user', content: [{ type: 'text', text: 'x' }] })) } as any
-    return { value: [{ role: 'user', text: 'first', toolUses: [], handle: at.head }] } as any
+    if (e.after !== undefined) return (e.after.startsWith(`${at.era}-`) ? { value: [] } : { value: { deny: 'no such row' } }) as any
+    const n = Math.min(e.last ?? 4096, 4096, at.rows)
+    return { value: Array.from({ length: n }, (_, i) => ({ role: 'user', text: 'x', toolUses: [], uuid: `${at.era}-r${at.rows - n + i}` })) } as any
   })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.compact', (_: any, e: any) => ({ messages: e.messages }) as any)
@@ -123,7 +126,8 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   let compactions = 0
   const compact = () => {
     compactions += 1
-    at.head = `summary-${compactions}`
+    at.era = `summary-${compactions}`
+    at.rows = 1
   }
   return { at, submitted, told, store, compact }
 }
@@ -257,10 +261,22 @@ test('another session id with another first message is another conversation, not
   await track($, [sent('design')])
   // A /clear: another id, another first message.
   at.id = 's2'
-  at.head = 'h-s2'
+  at.era = 'e-s2'
   await prompt($, 'something else')
   expect(told()).toEqual([INSTRUCTION, INSTRUCTION])
   expect(at.register).toEqual([])
+})
+
+test('a conversation longer than the 4096 rows a read returns is not taken for compacted', async ($, on) => {
+  const { at, told } = engine(on)
+  at.rows = 5000
+  await start($)
+  await prompt($, 'start')
+  at.rows = 5003
+  await prompt($, 'go on')
+  at.rows = 5010
+  await prompt($, 'more')
+  expect(told().filter(t => t.includes('compacted'))).toEqual([])
 })
 
 test('a conversation never told is told the instruction itself, not a recovery', async ($, on) => {

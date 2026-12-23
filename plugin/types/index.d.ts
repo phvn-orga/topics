@@ -42,7 +42,7 @@ export type TopicsConversation = {
   isTold: boolean
   /** The instruction to tell again at the next main-thread step, and why. */
   retell: Recovery | null
-  /** The handle of the conversation's first message as last seen under `id`: another one means a compaction or a rewind. */
+  /** The uuid of the oldest row read under `id`: gone, the conversation was compacted or rewound. */
   head: string | null
 }
 

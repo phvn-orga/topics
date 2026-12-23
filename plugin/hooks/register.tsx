@@ -41,30 +41,34 @@ async function hasRows($: $) {
   return (await $.session.messages({ as: 'api', last: 1 })).length > 0
 }
 
-// The first message of the main conversation as the engine now holds it,
-// by its handle; null for none. A compaction replaces it with its summary, and
-// a rewind or a load that drops it changes it too.
-async function headOf($: $): Promise<string | null> {
-  const rows = await $.session.messages({ id: await $.session.id() })
-  return Array.isArray(rows) ? (rows[0]?.handle ?? null) : null
+// The oldest row a read returns, by its uuid; null for none. A read stops at
+// the 4096 newest, so on a longer conversation that is not its first row:
+// any row as old does, since a compaction takes it too.
+async function headRow($: $): Promise<string | null> {
+  const rows = await $.session.messages({ last: 4096 })
+  return Array.isArray(rows) ? (rows[0]?.uuid ?? null) : null
 }
 
 // The fallback for accounts where a built-in plugin withholds session.compact:
 // the history compared with the one last seen, at the main thread's prompt and
 // at the end of its turns. Under another session id it is another
 // conversation (a /clear, a resume or a branch whose session.load this mod
-// missed), entered as such, never taken for a compaction. Under the same id,
-// its first message gone means a compaction or a rewind, and the row that told
-// the instruction went with it. A conversation never told is told the
+// missed), entered as such, never taken for a compaction. Under the same id, a
+// compaction summarizes the oldest rows, so the head row last seen is gone and
+// the engine refuses to read on from it; a rewind past it too. The row that
+// told the instruction went with it. A conversation never told is told the
 // instruction itself, at its first step.
 async function noticeCompaction($: $) {
   const id = await $.session.id()
   if ((await read($, conversationState)).id !== id) await enter($, id, (await load($, id).catch(() => null)) ? 'resumed' : 'new')
-  const head = await headOf($)
+  const last = (await read($, conversationState)).head
+  const isGone = last !== null && !Array.isArray(await $.session.messages({ after: last }))
+  if (last !== null && !isGone) return
+  const head = await headRow($)
   await update($, conversationState, c => ({
     ...c,
     head,
-    retell: c.retell ?? (c.isTold && c.head !== null && head !== c.head ? 'compacted' : null),
+    retell: c.retell ?? (isGone && c.isTold ? 'compacted' : null),
   }))
 }
 
@@ -86,7 +90,7 @@ async function tellOwed($: $) {
     await update($, conversationState, c => (o.why === null ? { ...c, isTold: false } : { ...c, retell: c.retell ?? o.why }))
     return
   }
-  const head = await headOf($)
+  const head = await headRow($)
   await update($, conversationState, c => ({ ...c, head }))
 }
 

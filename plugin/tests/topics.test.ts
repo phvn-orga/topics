@@ -110,7 +110,6 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('session.compact', (_: any, e: any) => ({ messages: e.messages }) as any)
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }) as any)
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__topics__${e.name}` } }) as any)
-  on('tool.call', () => ({ result: 'ok' }) as any)
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('prompt.submit', (_: any, e: any) => (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
   on('ui.focus', () => ({}) as any)
@@ -122,9 +121,10 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
 const start = ($: any) => $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true } as any)
 const prompt = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as any)
 const track = ($: any, topics: object[], agentId?: string) => $.tool.call({ tool: TOOL, topics, ...(agentId ? { agentId } : {}) } as any)
-const callWith = async ($: any, at: { count: number }, count: number, agentId?: string) => {
+// A turn starting over a main-thread request of `count` messages, or a subagent's.
+const turnWith = async ($: any, at: { count: number }, count: number, agentId?: string) => {
   at.count = count
-  await $.tool.call({ tool: 'Read', file_path: '/x', ...(agentId ? { agentId } : {}) } as any)
+  await $.turn.start({ text: 'go', turnId: 't1', ...(agentId ? { agentId } : {}) } as any)
 }
 // A compaction's transcript: it leaves one message at least.
 const COMPACTED = [{ role: 'user', text: 'summary', toolUses: [] }]
@@ -197,14 +197,14 @@ test('after a compaction event the instruction is told again once, and the count
   // A subagent's and a precomputed compaction are none of the main thread's.
   await $.session.compact({ trigger: 'precompute', messages: COMPACTED } as any)
   await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: COMPACTED } as any)
-  await callWith($, at, 41)
+  await turnWith($, at, 41)
   expect(told()).toHaveLength(1)
   await $.session.compact({ trigger: 'auto', messages: COMPACTED } as any)
   // The next main-thread step finds the messages dropped too: one row, not two.
-  await callWith($, at, 3)
+  await turnWith($, at, 3)
   expect(told()).toHaveLength(2)
   expect(told()[1]).toContain('The conversation was just compacted or rewound.')
-  await callWith($, at, 5)
+  await turnWith($, at, 5)
   await prompt($, 'go on')
   expect(told()).toHaveLength(2)
 })
@@ -214,12 +214,12 @@ test('without the event, a drop in the main thread\'s messages tells the instruc
   await start($)
   at.count = 40
   await prompt($, 'start')
-  await callWith($, at, 3, 'a1')
+  await turnWith($, at, 3, 'a1')
   expect(told()).toHaveLength(1)
-  await callWith($, at, 3)
+  await turnWith($, at, 3)
   expect(told()).toHaveLength(2)
   expect(told()[1]).toContain('compacted')
-  await callWith($, at, 4)
+  await turnWith($, at, 4)
   expect(told()).toHaveLength(2)
 })
 

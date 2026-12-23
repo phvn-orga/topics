@@ -44,7 +44,10 @@ async function apiMessageCount($: $) {
 // The fallback for accounts where a built-in plugin withholds session.compact:
 // the messages the main thread's next request is built from drop in number
 // after a compaction, and after a rewind, which may have taken the told row
-// with it. The first count is only recorded.
+// with it. The first count is only recorded. Counted at the main thread's
+// prompt and turn start only: a catch-all tool.call hook would cost every
+// tool its background moves and live output, so a compaction within a turn
+// waits for the event, or for the next turn.
 async function noticeDrop($: $) {
   const count = await apiMessageCount($)
   await update($, conversationState, c => ({
@@ -76,10 +79,10 @@ async function tellOwed($: $) {
   await update($, conversationState, c => ({ ...c, apiMessages: count }))
 }
 
-// A main-thread step: the count read where it is taken, then what is owed told. Never throws.
-async function mainStep($: $, isCounting: boolean) {
+// A main-thread step: the count read, then what is owed told. Never throws.
+async function mainStep($: $) {
   try {
-    if (isCounting) await noticeDrop($)
+    await noticeDrop($)
     await tellOwed($)
   } catch {}
 }
@@ -225,20 +228,13 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    await mainStep($, true)
+    await mainStep($)
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await mainStep($, false)
+    if (e.agentId === undefined) await mainStep($)
     return next(e)
-  })
-
-  // What follows the call is the mod's: a failure there is never the call's.
-  on('tool.call', async ($, e, next) => {
-    const result = await next(e)
-    if ((e as { agentId?: string }).agentId === undefined) await mainStep($, true)
-    return result
   })
 
   on('tool.run', { tool: TOOL_FULL_NAME }, async ($, e) => onTool($, e, (e as { agentId?: string }).agentId)).catch(() => ({

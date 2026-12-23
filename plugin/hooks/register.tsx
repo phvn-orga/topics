@@ -24,8 +24,8 @@ const registerState = atom({ plugin: 'topics', key: 'register' } as const, [] as
 // Change a tag when its value's fields change: a value an earlier version stored outlives a reload.
 const VIEW: TopicsView = { isOpen: false, folded: {}, replyTo: null }
 const viewState = atom({ plugin: 'topics', key: 'view' } as const, VIEW, { shape: 'view-1' })
-const NONE: TopicsConversation = { id: null, isTold: false, retell: null, apiMessages: null }
-const conversationState = atom({ plugin: 'topics', key: 'conversation' } as const, NONE, { shape: 'conversation-1' })
+const NONE: TopicsConversation = { id: null, isTold: false, retell: null, head: null }
+const conversationState = atom({ plugin: 'topics', key: 'conversation' } as const, NONE, { shape: 'conversation-3' })
 
 // The tool's full name, as TOOL.name gives it under this plugin: a matcher takes a literal.
 const TOOL_FULL_NAME = 'mcp__topics__track_topics'
@@ -37,30 +37,41 @@ function tell($: $, text: string) {
   return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
 }
 
-async function apiMessageCount($: $) {
-  return (await $.session.messages({ as: 'api' })).length
+async function hasRows($: $) {
+  return (await $.session.messages({ as: 'api', last: 1 })).length > 0
+}
+
+// The first message of the main conversation as the engine now holds it,
+// by its handle; null for none. A compaction replaces it with its summary, and
+// a rewind or a load that drops it changes it too.
+async function headOf($: $): Promise<string | null> {
+  const rows = await $.session.messages({ id: await $.session.id() })
+  return Array.isArray(rows) ? (rows[0]?.handle ?? null) : null
 }
 
 // The fallback for accounts where a built-in plugin withholds session.compact:
-// the messages the main thread's next request is built from drop in number
-// after a compaction, and after a rewind, which may have taken the told row
-// with it. The first count is only recorded. Counted at the main thread's
-// prompt and turn start only: a catch-all tool.call hook would cost every
-// tool its background moves and live output, so a compaction within a turn
-// waits for the event, or for the next turn.
-async function noticeDrop($: $) {
-  const count = await apiMessageCount($)
+// the history compared with the one last seen, at the main thread's prompt and
+// at the end of its turns. Under another session id it is another
+// conversation (a /clear, a resume or a branch whose session.load this mod
+// missed), entered as such, never taken for a compaction. Under the same id,
+// its first message gone means a compaction or a rewind, and the row that told
+// the instruction went with it. A conversation never told is told the
+// instruction itself, at its first step.
+async function noticeCompaction($: $) {
+  const id = await $.session.id()
+  if ((await read($, conversationState)).id !== id) await enter($, id, (await load($, id).catch(() => null)) ? 'resumed' : 'new')
+  const head = await headOf($)
   await update($, conversationState, c => ({
     ...c,
-    apiMessages: count,
-    retell: c.retell ?? (c.apiMessages !== null && count < c.apiMessages ? 'compacted' : null),
+    head,
+    retell: c.retell ?? (c.isTold && c.head !== null && head !== c.head ? 'compacted' : null),
   }))
 }
 
 // What is owed to the main thread, at one of its steps: the instruction told
 // again after a compaction or at a resume, else told for the first time. The
-// claim is written first, so two steps racing tell it once; the count after
-// telling is recorded, so the fallback does not take the compaction just
+// claim is written first, so two steps racing tell it once; the head after
+// telling is recorded, so the comparison does not take the compaction just
 // told for another.
 async function tellOwed($: $) {
   let owed: { why: Recovery | null } | null = null
@@ -75,14 +86,14 @@ async function tellOwed($: $) {
     await update($, conversationState, c => (o.why === null ? { ...c, isTold: false } : { ...c, retell: c.retell ?? o.why }))
     return
   }
-  const count = await apiMessageCount($)
-  await update($, conversationState, c => ({ ...c, apiMessages: count }))
+  const head = await headOf($)
+  await update($, conversationState, c => ({ ...c, head }))
 }
 
-// A main-thread step: the count read, then what is owed told. Never throws.
-async function mainStep($: $) {
+// A main-thread step: the history compared where it is, then what is owed told. Never throws.
+async function mainStep($: $, isComparing: boolean) {
   try {
-    await noticeDrop($)
+    if (isComparing) await noticeCompaction($)
     await tellOwed($)
   } catch {}
 }
@@ -91,11 +102,19 @@ async function mainStep($: $) {
 
 const PREFIX = 'register:'
 
+// Saves one after another, each of what the state holds when it runs: two
+// calls at once never leave the store with the earlier one's register.
+let saving: Promise<void> = Promise.resolve()
+
 // A failed write costs the register a resume, never the call under way.
-async function save($: $, id: string, topics: Topic[]) {
-  try {
-    await $.store.set(`${PREFIX}${id}`, { topics, at: await $.clock.now() })
-  } catch {}
+async function saveNow($: $) {
+  const run = saving.then(async () => {
+    try {
+      await $.store.set(`${PREFIX}${await $.session.id()}`, { topics: await read($, registerState), at: await $.clock.now() })
+    } catch {}
+  })
+  saving = run
+  await run
 }
 
 async function load($: $, id: string): Promise<Topic[] | null> {
@@ -116,19 +135,18 @@ async function purge($: $) {
 // ---- Conversations ----
 
 // The session entered conversation `id`: new (nothing told yet), resumed (its
-// saved register back, the instruction told again) or branched (the register
-// and what was told go on with the rows it copied).
-async function enter($: $, id: string, how: 'new' | 'resumed' | 'branched') {
-  if (how === 'branched') {
-    const topics = await read($, registerState)
-    await update($, conversationState, c => ({ ...c, id, retell: null, apiMessages: null }))
-    await save($, id, topics)
+// saved register back, the instruction told again) or continued (a branch or
+// a rewind: the register and what was told go on with the rows it carried).
+async function enter($: $, id: string, how: 'new' | 'resumed' | 'continued') {
+  if (how === 'continued') {
+    await update($, conversationState, c => ({ ...c, id }))
+    await saveNow($)
     return
   }
   const saved = how === 'resumed' ? await load($, id).catch(() => null) : null
   await update($, registerState, () => saved ?? [])
   await update($, viewState, () => VIEW)
-  await update($, conversationState, () => ({ id, isTold: how === 'resumed', retell: how === 'resumed' ? ('resumed' as const) : null, apiMessages: null }))
+  await update($, conversationState, () => ({ id, isTold: how === 'resumed', retell: how === 'resumed' ? ('resumed' as const) : null, head: null }))
 }
 
 // At the session's start, and again at a hot reload, which keeps the state:
@@ -138,15 +156,15 @@ async function start($: $) {
   // A conversation that does not read costs the register, never the command and the tool below.
   try {
     const id = await $.session.id()
-    if ((await read($, conversationState)).id !== id) await enter($, id, (await apiMessageCount($)) > 0 ? 'resumed' : 'new')
+    if ((await read($, conversationState)).id !== id) await enter($, id, (await hasRows($)) ? 'resumed' : 'new')
   } catch {}
   void purge($).catch(() => undefined)
   await $.command.register({ name: 'topics', description: "Prints this conversation's register of topics" })
   await $.tool.register({ ...TOOL, isDeferred: false })
 }
 
-// A /clear, a resume or a branch binds another session id; a rewind keeps
-// it, and the count's drop tells the instruction again.
+// A /clear, a resume or a branch binds another session id; a rewind
+// usually keeps it, and the history's comparison tells the instruction again.
 async function afterLoad($: $, e: { id?: string; messages?: readonly unknown[] }, id: string) {
   if ((await read($, conversationState)).id === id) return
   await enter($, id, entered(e))
@@ -162,6 +180,8 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
   let error: string | null = null
   let saved: Topic[] = []
   await update($, registerState, topics => {
+    // Run again on a version miss: only the last run's outcome answers.
+    error = null
     const r = applyTopics(topics, input, now)
     if ('error' in r) {
       error = r.error
@@ -171,7 +191,7 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
     return r.topics
   })
   if (error !== null) return { deny: error }
-  await save($, await $.session.id(), saved)
+  await saveNow($)
   return { result: `Topics saved. ${reminder(saved)}` }
 }
 
@@ -228,13 +248,20 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    await mainStep($)
+    await mainStep($, true)
     return next(e)
   })
 
+  // What the event owes is told at the turn's start; the history is compared at its end.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) await mainStep($)
+    if (e.agentId === undefined) await mainStep($, false)
     return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) await mainStep($, true)
+    return result
   })
 
   on('tool.run', { tool: TOOL_FULL_NAME }, async ($, e) => onTool($, e, (e as { agentId?: string }).agentId)).catch(() => ({

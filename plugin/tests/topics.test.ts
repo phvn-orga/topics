@@ -93,19 +93,23 @@ test('a reply names the topic it answers', () => {
 // next request as `count` messages, a store in memory, the bottoms of the
 // events the tests raise, and the prompts the mod sends.
 const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
-  const at = { id: 's1', count: 0, register: [] as Topic[] }
+  const at = { id: 's1', count: 0, head: 'h0', register: [] as Topic[] }
   const submitted: { text: string; asUser?: boolean }[] = []
   const store: Record<string, unknown> = { ...opts.store }
+  const session = mock.session(on)
   on('store.get', (_: any, e: any) => ({ value: store[e.key] }) as any)
   on('store.set', (_: any, e: any) => ((store[e.key] = e.value), { value: undefined }) as any)
   on('store.keys', () => ({ value: Object.keys(store) }) as any)
   on('store.delete', (_: any, e: any) => (delete store[e.key], { value: undefined }) as any)
   // What the mod publishes, as another mod reads it.
   on('state.set', { plugin: 'topics', key: 'register' }, (_: any, e: any, next: any) => ((at.register = e.value), next(e)))
-  const session = mock.session(on)
   on('clock.now', () => ({ value: NOW }))
   on('session.id', () => ({ value: at.id }) as any)
-  on('session.messages', (_: any, e: any) => ({ value: Array.from({ length: e.as === 'api' ? at.count : 0 }, () => ({ role: 'user', content: 'x' })) }) as any)
+  // The conversation's rows: `count` of them past its first, whose handle is `head`.
+  on('session.messages', (_: any, e: any) => {
+    if (e.as === 'api') return { value: Array.from({ length: at.count }, () => ({ role: 'user', content: [{ type: 'text', text: 'x' }] })) } as any
+    return { value: [{ role: 'user', text: 'first', toolUses: [], handle: at.head }] } as any
+  })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.compact', (_: any, e: any) => ({ messages: e.messages }) as any)
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }) as any)
@@ -115,17 +119,20 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('ui.focus', () => ({}) as any)
   // The rows the mod told the main thread, as text.
   const told = () => session.appended().map(r => (r.message.content[0] as unknown as { text: string }).text)
-  return { at, submitted, told, store }
+  // A compaction: its summary is the conversation's first message now.
+  let compactions = 0
+  const compact = () => {
+    compactions += 1
+    at.head = `summary-${compactions}`
+  }
+  return { at, submitted, told, store, compact }
 }
 
 const start = ($: any) => $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true } as any)
 const prompt = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as any)
 const track = ($: any, topics: object[], agentId?: string) => $.tool.call({ tool: TOOL, topics, ...(agentId ? { agentId } : {}) } as any)
-// A turn starting over a main-thread request of `count` messages, or a subagent's.
-const turnWith = async ($: any, at: { count: number }, count: number, agentId?: string) => {
-  at.count = count
-  await $.turn.start({ text: 'go', turnId: 't1', ...(agentId ? { agentId } : {}) } as any)
-}
+// A turn starting, the main thread's or a subagent's.
+const turn = ($: any, agentId?: string) => $.turn.start({ text: 'go', turnId: 't1', ...(agentId ? { agentId } : {}) } as any)
 // A compaction's transcript: it leaves one message at least.
 const COMPACTED = [{ role: 'user', text: 'summary', toolUses: [] }]
 
@@ -165,11 +172,12 @@ test('the register is saved under the conversation it belongs to', async ($, on)
 })
 
 // session.load answers an id only core mints: the kit cannot raise it, so its rule is checked alone.
-test('a load binding a saved id resumes, one copying rows branches, one with none clears', () => {
+test('a load of an id resumes, of rows (a branch, or a rewind with its id) continues, of none clears', () => {
   expect(entered({ id: 's1' })).toBe('resumed')
-  expect(entered({ id: 's1', messages: [{}] })).toBe('resumed')
-  expect(entered({ messages: [{}] })).toBe('branched')
+  expect(entered({ id: 's1', messages: [{}] })).toBe('continued')
+  expect(entered({ messages: [{}] })).toBe('continued')
   expect(entered({ messages: [] })).toBe('new')
+  expect(entered({})).toBe('new')
 })
 
 test('a process started on a conversation with rows finds its saved register and tells the instruction again', async ($, on) => {
@@ -188,39 +196,86 @@ test('registers untouched for 30 days are purged at the start', async ($, on) =>
   expect(Object.keys(store).sort()).toEqual(['other', 'register:recent'])
 })
 
-test('after a compaction event the instruction is told again once, and the count does not tell it a second time', async ($, on) => {
+const turnEnd = ($: any, agentId?: string) => $.turn.complete({ turnId: 't1', answer: 'done', ...(agentId ? { agentId } : {}) } as any)
+
+test('after a compaction event the instruction is told again once, and the history comparison does not tell it a second time', async ($, on) => {
+  const { told, compact } = engine(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }) as any)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  expect(told()).toEqual([INSTRUCTION])
+  // A subagent's and a precomputed compaction are none of the main thread's.
+  await $.session.compact({ trigger: 'precompute', messages: COMPACTED } as any)
+  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: COMPACTED } as any)
+  await turn($)
+  expect(told()).toHaveLength(1)
+  await $.session.compact({ trigger: 'auto', messages: COMPACTED } as any)
+  compact()
+  await turn($)
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('The conversation was just compacted or rewound.')
+  expect(told()[1]).toContain('"design" (active)')
+  await turnEnd($)
+  await prompt($, 'go on')
+  expect(told()).toHaveLength(2)
+})
+
+test('without the event, the first message gone under the same id tells the instruction again once, at the end of the turn compacted', async ($, on) => {
+  const { told, compact } = engine(on)
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }) as any)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  compact()
+  // A subagent's turn compares nothing.
+  await turnEnd($, 'a1')
+  expect(told()).toHaveLength(1)
+  await turnEnd($)
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('compacted')
+  expect(told()[1]).toContain('"design" (active)')
+  await prompt($, 'more')
+  await turnEnd($)
+  expect(told()).toHaveLength(2)
+})
+
+test('without the event, a compaction between turns is caught at the next prompt', async ($, on) => {
+  const { told, compact } = engine(on)
+  await start($)
+  await prompt($, 'start')
+  compact()
+  await prompt($, 'go on')
+  expect(told()).toHaveLength(2)
+  expect(told()[1]).toContain('compacted')
+})
+
+test('another session id with another first message is another conversation, not a compaction', async ($, on) => {
+  const { at, told } = engine(on)
+  await start($)
+  await prompt($, 'start')
+  await track($, [sent('design')])
+  // A /clear: another id, another first message.
+  at.id = 's2'
+  at.head = 'h-s2'
+  await prompt($, 'something else')
+  expect(told()).toEqual([INSTRUCTION, INSTRUCTION])
+  expect(at.register).toEqual([])
+})
+
+test('a conversation never told is told the instruction itself, not a recovery', async ($, on) => {
   const { at, told } = engine(on)
   await start($)
   at.count = 40
   await prompt($, 'start')
   expect(told()).toEqual([INSTRUCTION])
-  // A subagent's and a precomputed compaction are none of the main thread's.
-  await $.session.compact({ trigger: 'precompute', messages: COMPACTED } as any)
-  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: COMPACTED } as any)
-  await turnWith($, at, 41)
-  expect(told()).toHaveLength(1)
-  await $.session.compact({ trigger: 'auto', messages: COMPACTED } as any)
-  // The next main-thread step finds the messages dropped too: one row, not two.
-  await turnWith($, at, 3)
-  expect(told()).toHaveLength(2)
-  expect(told()[1]).toContain('The conversation was just compacted or rewound.')
-  await turnWith($, at, 5)
-  await prompt($, 'go on')
-  expect(told()).toHaveLength(2)
 })
 
-test('without the event, a drop in the main thread\'s messages tells the instruction again once; a subagent counts nothing', async ($, on) => {
-  const { at, told } = engine(on)
+test('two tool calls at once leave both topics in the store', async ($, on) => {
+  const { store } = engine(on)
   await start($)
-  at.count = 40
-  await prompt($, 'start')
-  await turnWith($, at, 3, 'a1')
-  expect(told()).toHaveLength(1)
-  await turnWith($, at, 3)
-  expect(told()).toHaveLength(2)
-  expect(told()[1]).toContain('compacted')
-  await turnWith($, at, 4)
-  expect(told()).toHaveLength(2)
+  await Promise.all([track($, [sent('a')]), track($, [sent('b')])])
+  expect(((store['register:s1'] as any).topics as Topic[]).map(t => t.label).sort()).toEqual(['a', 'b'])
 })
 
 test('/topics prints the register', async ($, on) => {

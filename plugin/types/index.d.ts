@@ -42,8 +42,8 @@ export type TopicsConversation = {
   isTold: boolean
   /** The instruction to tell again at the next main-thread step, and why. */
   retell: Recovery | null
-  /** The main thread's message count as last seen: a drop means a compaction or a rewind. */
-  apiMessages: number | null
+  /** The handle of the conversation's first message as last seen under `id`: another one means a compaction or a rewind. */
+  head: string | null
 }
 
 declare module 'claude-code' {

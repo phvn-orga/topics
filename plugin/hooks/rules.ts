@@ -178,11 +178,11 @@ export const stateWord = (t: Topic) =>
 
 /**
  * How the session entered another conversation, from what `session.load`
- * bound: a saved one by its id (resumed), rows of the running one copied
- * into a new one (branched), or none (cleared: a new one).
+ * bound: a saved one by its id alone (resumed); rows carried over, a branch
+ * or a rewind (continued, the register going on with them); none (cleared).
  */
-export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'resumed' | 'branched' | 'new' =>
-  e.id !== undefined ? 'resumed' : (e.messages?.length ?? 0) > 0 ? 'branched' : 'new'
+export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'resumed' | 'continued' | 'new' =>
+  (e.messages?.length ?? 0) > 0 ? 'continued' : e.id !== undefined && e.messages === undefined ? 'resumed' : 'new'
 
 /** The prompt a reply to a topic goes out as: the agent knows which topic it answers, and updates it itself. */
 export const replyPrompt = (label: string, text: string) => `Reply about the topic "${label}":\n\n${text.trim()}`

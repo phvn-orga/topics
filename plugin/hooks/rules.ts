@@ -2,7 +2,7 @@
 // tool the main thread keeps the register with, what a call of it changes,
 // and the texts the agent and the person read.
 
-import type { Effort, ModelName, Recovery, Topic, TopicState } from '../types'
+import type { Effort, ModelName, Recovery, Topic, TopicAsk, TopicState, TopicWait } from '../types'
 
 export const MODELS: readonly ModelName[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -17,6 +17,8 @@ export const HISTORY_KEEP = 60
 const NEXT_MAX = 20
 const LABEL_MAX = 80
 const STEP_MAX = 200
+/** A question may carry its options, which a cut would lose. */
+const QUESTION_MAX = 600
 /** How long a conversation's register is kept for a resume after its last change. */
 export const KEEP_MS = 30 * 24 * 3600 * 1000
 
@@ -29,6 +31,18 @@ export const familyOf = (model: unknown): ModelName | null => {
 
 const isEffort = (v: unknown): v is Effort => typeof v === 'string' && (EFFORTS as readonly string[]).includes(v)
 
+const WAIT_SCHEMA = {
+  type: 'object',
+  properties: {
+    kind: { type: 'string', enum: ['ci', 'review', 'agents', 'run', 'other'] },
+    repo: { type: 'string' },
+    pr: { type: 'integer' },
+    url: { type: 'string' },
+  },
+  required: ['kind'],
+  description: "What a waiting topic waits on. ci, review: with repo (owner/name) and pr; agents: your subagents or workflows; run: one elsewhere, with url; other.",
+}
+
 /** The tool the main thread keeps its topics with: its name, what it is told, its input. */
 export const TOOL = {
   name: 'track_topics',
@@ -36,7 +50,7 @@ export const TOOL = {
     'Keep the register of the topics of this conversation: the pieces of work under way (a design, a feature, an investigation, a review), what you did and what remains.',
     'Call it at the end of every turn that opened, advanced, paused or closed a topic, before your final answer; skip it for a turn that only answered a side question.',
     'Send only the topics this turn changed, each whole: a topic is found by its label, so copy an existing label exactly.',
-    "For each: state (active: you work on it; awaiting: it waits for the user, ask the question in your answer; waiting: it waits on something outside, such as CI, a review or a merge, named in waitingOn; done: nothing remains); done: the steps THIS turn finished, short and concrete, added to the topic's history (empty if none); next: every step that remains, the next one first, as a short task list (empty when done); and model and effort: the level the REMAINING work calls for, not the topic as a whole. A design left with a pull request to merge is haiku low.",
+    "For each: state (active: you work on it; awaiting: it waits for the user, ask the question in your answer and give it in asks; waiting: it waits on something outside, such as CI, a review or a merge, named in waitingOn and typed in wait; done: nothing remains); done: the steps THIS turn finished, short and concrete, added to the topic's history (empty if none); next: every step that remains for you, the next one first, as a short task list (empty when done); asks: the steps that wait for the user, in any open state, each with its question, left out of next; and model and effort: the level the REMAINING work calls for, not the topic as a whole. A design left with a pull request to merge is haiku low.",
     'To take a topic out of the register altogether (one opened by mistake, or the user asks), send its label with remove: true; a finished topic is done, not removed.',
     'The person sees the register and may reply to a topic: the reply arrives as a prompt naming it. Update that topic yourself from what the reply says.',
   ].join(' '),
@@ -52,10 +66,16 @@ export const TOOL = {
             label: { type: 'string', description: 'A short name, under 80 characters, stable from one call to the next.' },
             state: { type: 'string', enum: [...TOPIC_STATES] },
             done: { type: 'array', items: { type: 'string' }, description: 'The steps this turn finished.' },
-            next: { type: 'array', items: { type: 'string' }, description: 'The steps that remain, the next one first.' },
+            next: { type: 'array', items: { type: 'string' }, description: 'The steps that remain for you, the next one first.' },
+            asks: {
+              type: 'array',
+              items: { type: 'object', properties: { step: { type: 'string' }, question: { type: 'string' } }, required: ['step', 'question'] },
+              description: 'The steps that wait for the user; at least one when awaiting.',
+            },
             model: { type: 'string', enum: [...MODELS] },
             effort: { type: 'string', enum: [...EFFORTS] },
             waitingOn: { type: 'string' },
+            wait: WAIT_SCHEMA,
             remove: { type: 'boolean', description: 'Takes the topic out of the register; the other fields are then ignored.' },
           },
           // Every field but the label is checked by applyTopics, so that a removal can send the label alone.
@@ -88,6 +108,33 @@ const isSteps = (v: unknown) => typeof v === 'string' || (Array.isArray(v) && v.
 const steps = (v: unknown): string[] =>
   (typeof v === 'string' ? [v] : Array.isArray(v) ? v : []).map(x => String(x).trim().slice(0, STEP_MAX)).filter(Boolean)
 
+/** One ask as the tool takes it; null when its step or its question is missing. */
+const askFrom = (v: unknown): TopicAsk | null => {
+  const { step, question } = (v ?? {}) as Record<string, unknown>
+  if (typeof step !== 'string' || typeof question !== 'string' || !step.trim() || !question.trim()) return null
+  return { step: step.trim().slice(0, STEP_MAX), question: question.trim().slice(0, QUESTION_MAX) }
+}
+
+const isAsks = (v: unknown) => v == null || (Array.isArray(v) && v.every(x => askFrom(x) !== null))
+const asksFrom = (v: unknown): TopicAsk[] => (Array.isArray(v) ? v : []).map(askFrom).filter((a): a is TopicAsk => a !== null).slice(0, NEXT_MAX)
+
+/** What a topic waits on, by kind; null for what does not read: the words of `waitingOn` are then all there is. */
+export const waitFrom = (v: unknown): TopicWait | null => {
+  const { kind, repo, pr, url } = (v ?? {}) as Record<string, unknown>
+  if (kind === 'agents' || kind === 'other') return { kind }
+  if (kind === 'run') return typeof url === 'string' && /^https?:\/\/\S+$/.test(url) ? { kind, url } : null
+  if (kind !== 'ci' && kind !== 'review') return null
+  if (typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo) || typeof pr !== 'number' || !Number.isInteger(pr) || pr < 1) return null
+  return { kind, repo, pr }
+}
+
+// The optional fields, each there only when it holds something.
+const optional = (asks: TopicAsk[], waitingOn: string | undefined, wait: TopicWait | null) => ({
+  ...(asks.length > 0 ? { asks } : {}),
+  ...(waitingOn ? { waitingOn } : {}),
+  ...(wait ? { wait } : {}),
+})
+
 /** A topic as it was saved, or null when it does not read as one. */
 export const topicFromSaved = (v: unknown): Topic | null => {
   if (!v || typeof v !== 'object') return null
@@ -102,7 +149,7 @@ export const topicFromSaved = (v: unknown): Topic | null => {
     next: steps(t.next),
     model,
     effort: t.effort,
-    ...(typeof t.waitingOn === 'string' ? { waitingOn: t.waitingOn } : {}),
+    ...optional(asksFrom(t.asks), typeof t.waitingOn === 'string' ? t.waitingOn : undefined, waitFrom(t.wait)),
     updatedAt: t.updatedAt,
   }
 }
@@ -133,6 +180,7 @@ export const applyTopics = (prev: readonly Topic[], input: unknown, now: number)
       !state && `state (one of ${TOPIC_STATES.join(', ')})`,
       !isSteps(t.done) && 'done (a list of steps)',
       !isSteps(t.next) && 'next (a list of steps)',
+      !isAsks(t.asks) && 'asks (a list of { step, question })',
       !model && `model (one of ${MODELS.join(', ')})`,
       !isEffort(t.effort) && `effort (one of ${EFFORTS.join(', ')})`,
     ].filter(Boolean)
@@ -148,7 +196,7 @@ export const applyTopics = (prev: readonly Topic[], input: unknown, now: number)
       next: state === 'done' ? [] : steps(t.next).slice(0, NEXT_MAX),
       model,
       effort: t.effort,
-      ...(waitingOn ? { waitingOn } : {}),
+      ...optional(state === 'done' ? [] : asksFrom(t.asks), waitingOn, state === 'waiting' ? waitFrom(t.wait) : null),
       updatedAt: now,
     }
     const at = next.findIndex(x => x.label === topic.label)
@@ -193,7 +241,8 @@ export const registerText = (topics: readonly Topic[]): string => {
   return topicsOrder(topics)
     .map(t => {
       const head = `${t.label} · ${stateWord(t)}${isOpen(t) ? ` · ${t.model} ${t.effort}` : ''}`
-      const lines = [...t.next.map((s, i) => `  ${i === 0 && t.state === 'active' ? '◼' : '◻'} ${s}`), ...t.history.slice(-3).map(s => `  ✔ ${s}`)]
+      const asks = (t.asks ?? []).flatMap(a => [`  ◇ ${a.step}`, `    ${a.question}`])
+      const lines = [...asks, ...t.next.map((s, i) => `  ${i === 0 && t.state === 'active' ? '◼' : '◻'} ${s}`), ...t.history.slice(-3).map(s => `  ✔ ${s}`)]
       return [head, ...lines].join('\n')
     })
     .join('\n\n')

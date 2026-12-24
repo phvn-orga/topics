@@ -2,7 +2,8 @@
 // topics with a tool of the mod (rules.ts), the register is published in the
 // mod's state for whoever reads it (auto-model, the Orca companion), saved per
 // conversation for a resume, and drawn as a band row (row.tsx) from which the
-// person replies to a topic. The mod never changes a topic itself: a reply
+// person replies to a topic, as another mod does for them through
+// `$.topics.reply`. The mod never changes a topic itself: a reply
 // goes out as a prompt naming the topic, and the agent updates it with the
 // tool, so it knows of every change.
 //
@@ -13,9 +14,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
+import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, isOpen, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
 import { REPLY_INPUT, drawLine, drawList, isFolded } from './row'
-import type { Recovery, Topic, TopicsConversation, TopicsView } from '../types'
+import type { Recovery, Topic, Topics, TopicsConversation, TopicsView } from '../types'
 
 type $ = EngineInterface
 
@@ -29,6 +30,9 @@ const conversationState = atom({ plugin: 'topics', key: 'conversation' } as cons
 
 // The tool's full name, as TOOL.name gives it under this plugin: a matcher takes a literal.
 const TOOL_FULL_NAME = 'mcp__topics__track_topics'
+
+/** The noun as `engine.create` adds it: this mod's hook answers its call, so a call gets this only when it fails. */
+const STUB: Topics = { reply: async () => false }
 
 // ---- Telling the main thread ----
 
@@ -199,6 +203,22 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
   return { result: `Topics saved. ${reminder(saved)}` }
 }
 
+// ---- Replying ----
+
+// The person's words, sent as their own, naming the topic: the agent updates it with the tool.
+async function submitReply($: $, label: string, text: string) {
+  await $.prompt.submit({ text: replyPrompt(label, text), asUser: true, consent: 'Replied to a topic' })
+}
+
+// The prompt waits for the running turn to end: the caller is not held until
+// then. It goes from a timer, since the engine refuses a prompt sent under a
+// hook that turn waits on, which the caller's may be.
+async function replyFor($: $, topic: string, text: string) {
+  if (!text.trim() || !(await read($, registerState)).some(t => t.label === topic && isOpen(t))) return false
+  $.clock.after(0, () => void submitReply($, topic, text).catch(error => $.ui.log(`topics: a reply was not sent: ${String(error)}`, { to: 'debug' })))
+  return true
+}
+
 // ---- The band row's acts ----
 
 async function toggle($: $) {
@@ -222,14 +242,15 @@ async function closeReply($: $) {
   await update($, viewState, v => (v.replyTo === null ? v : { ...v, replyTo: null }))
 }
 
-// The person's words, sent as their own, naming the topic: the agent updates it with the tool.
 async function sendReply($: $, label: string, text: string) {
   await closeReply($)
-  if (!text.trim()) return
-  await $.prompt.submit({ text: replyPrompt(label, text), asUser: true, consent: 'Replied to a topic from the band' })
+  if (text.trim()) await submitReply($, label, text)
 }
 
 export const register: Register = on => {
+  on('engine.create', async (_, e, next) => ({ ...(await next(e)), topics: STUB }))
+  on('topics.reply', async ($, e) => ({ value: await replyFor($, e.topic, e.text) }))
+
   on('session.start', async ($, e, next) => {
     await start($).catch(() => undefined)
     return next(e)

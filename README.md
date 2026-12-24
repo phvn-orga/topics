@@ -23,7 +23,7 @@ Closed, the row shows the latest topic. Select it to open the list. Each topic h
 
 ## Replying to a topic
 
-Each open topic has a reply button that opens an input (Esc or an empty reply cancels). The reply is sent as a prompt that starts a turn at once and names the topic it answers. The mod never edits a topic itself: the agent updates the register from what you said.
+Each open topic has a reply button that opens an input (Esc or an empty reply cancels). The reply is sent as a prompt that starts a turn at once and names the topic it answers. The mod never edits a topic itself: the agent updates the register from what you said. A reply that is refused (by another mod, a settings hook or a Stop) is shown in the transcript with its text and the reason, unless what refused it already gave the text back.
 
 ## Command
 
@@ -35,11 +35,12 @@ None.
 
 ## State it publishes
 
-For other mods. The `register` key and the `Topic` shape are stable; `view` and `conversation` belong to the mod. Types are in `plugin/types/index.d.ts`.
+For other mods. The `register` and `refusedReply` keys and their shapes are stable; `view` and `conversation` belong to the mod. Types are in `plugin/types/index.d.ts`.
 
 | Key | Content |
 | --- | --- |
 | `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `updatedAt` |
+| `refusedReply` | The last reply that was refused or failed to send, as `{ at, topic, text, reason }`; null once a later reply to that topic goes, or in another conversation |
 | `view` | Whether the list is open, which topics are folded, the topic a reply is typed for |
 | `conversation` | Whether the agent was told, a pending re-tell, the head of the history used to detect compaction |
 
@@ -56,7 +57,7 @@ A `wait` the agent filled wrong is dropped and the words stay. Mods that must st
 
 ## API for other mods
 
-`$.topics.reply({ topic, text })` sends the person's reply to a topic, with the same prompt as the reply button. It answers `false`, and sends nothing, when no open topic has that label or the text is blank. The prompt starts a turn once the session is idle, and the call answers without waiting for it.
+`$.topics.reply({ topic, text })` sends the person's reply to a topic, with the same prompt as the reply button. It answers `false`, and sends nothing, when no open topic has that label or the text is blank. The prompt starts a turn once the session is idle, and the call answers without waiting for it. A prompt refused after that (by another mod, a settings hook or a Stop) shows in the `refusedReply` state.
 
 ## Known limits
 

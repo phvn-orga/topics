@@ -233,7 +233,12 @@ export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'res
   (e.messages?.length ?? 0) > 0 ? 'continued' : e.id !== undefined && e.messages === undefined ? 'resumed' : 'new'
 
 /** The prompt a reply to a topic goes out as: the agent knows which topic it answers, and updates it itself. */
-export const replyPrompt = (label: string, text: string) => `Reply about the topic "${label}":\n\n${text.trim()}`
+export const replyPrompt = (label: string, text: string) => `${replyHead(label)}\n\n${text.trim()}`
+
+const replyHead = (label: string) => `Reply about the topic "${label}":`
+
+/** Whether a prompt that went is a reply to this topic, sent by the mod or by the person from the prompt box, a draft around it. */
+export const isReplyTo = (label: string, prompt: string) => prompt.includes(replyHead(label))
 
 /** The register as text, for `/topics`. */
 export const registerText = (topics: readonly Topic[]): string => {

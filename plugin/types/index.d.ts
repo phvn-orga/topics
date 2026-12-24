@@ -1,6 +1,6 @@
 // What the topics mod publishes, and its noun `$.topics`. `register` is read by
-// other mods (auto-model) and by the Orca companion: keep that key and the
-// Topic shape stable. The other keys are the mod's own.
+// other mods (auto-model) and by the Orca companion, which reads `refusedReply`
+// too: keep both keys and their shapes stable. The other keys are the mod's own.
 
 export type ModelName = 'haiku' | 'sonnet' | 'opus' | 'fable'
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -60,13 +60,29 @@ export type TopicsConversation = {
   head: string | null
 }
 
+/**
+ * The last reply to a topic whose prompt was refused (a mod, a settings hook,
+ * a Stop) or failed to send, with the person's text. Null once a later reply
+ * to that topic goes, or in another conversation.
+ */
+export type RefusedReply = {
+  /** When it was refused (ms). */
+  at: number
+  /** The topic's label. */
+  topic: string
+  text: string
+  /** Why, in the words of what refused it. */
+  reason: string
+}
+
 /** `$.topics`, for whoever shows the register elsewhere. */
 export type Topics = {
   /**
    * Sends the person's reply to a topic, as the band's reply button does: a
    * prompt of theirs naming the topic, which starts a turn once the session is
    * idle. False, and nothing sent, when no open topic has that label or the
-   * text is blank. The answer does not wait for the prompt to enter.
+   * text is blank. The answer does not wait for the prompt to enter: one
+   * refused after it shows in the state's `refusedReply`.
    *
    * @example
    * await $.topics.reply({ topic: topic.label, text: 'take option B' })
@@ -83,6 +99,7 @@ declare module 'claude-code' {
       register: Topic[]
       view: Shaped<TopicsView>
       conversation: Shaped<TopicsConversation>
+      refusedReply: RefusedReply | null
     }
   }
 }

@@ -14,9 +14,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, isOpen, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
+import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, isOpen, isReplyTo, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
 import { REPLY_INPUT, drawLine, drawList, isFolded } from './row'
-import type { Recovery, Topic, Topics, TopicsConversation, TopicsView } from '../types'
+import type { Recovery, RefusedReply, Topic, Topics, TopicsConversation, TopicsView } from '../types'
 
 type $ = EngineInterface
 
@@ -27,6 +27,8 @@ const VIEW: TopicsView = { isOpen: false, folded: {}, replyTo: null }
 const viewState = atom({ plugin: 'topics', key: 'view' } as const, VIEW, { shape: 'view-1' })
 const NONE: TopicsConversation = { id: null, isTold: false, retell: null, head: null }
 const conversationState = atom({ plugin: 'topics', key: 'conversation' } as const, NONE, { shape: 'conversation-3' })
+
+const refusedState = atom({ plugin: 'topics', key: 'refusedReply' } as const, null as RefusedReply | null)
 
 // The tool's full name, as TOOL.name gives it under this plugin: a matcher takes a literal.
 const TOOL_FULL_NAME = 'mcp__topics__track_topics'
@@ -146,6 +148,7 @@ async function purge($: $) {
 // saved register back, the instruction told again) or continued (a branch or
 // a rewind: the register and what was told go on with the rows it carried).
 async function enter($: $, id: string, how: 'new' | 'resumed' | 'continued') {
+  await update($, refusedState, () => null)
   if (how === 'continued') {
     await update($, conversationState, c => ({ ...c, id }))
     await saveNow($)
@@ -207,7 +210,29 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
 
 // The person's words, sent as their own, naming the topic: the agent updates it with the tool.
 async function submitReply($: $, label: string, text: string) {
-  await $.prompt.submit({ text: replyPrompt(label, text), asUser: true, consent: 'Replied to a topic' })
+  const prompt = replyPrompt(label, text)
+  const reason = await $.prompt.submit({ text: prompt, asUser: true, consent: 'Replied to a topic' }).then(
+    r => r.drop,
+    error => String(error),
+  )
+  // This mod's own prompt.submit hook may not hear its own prompt: settled here too.
+  if (reason === undefined) await settleRefused($, prompt)
+  else await tellRefused($, prompt, { at: await $.clock.now(), topic: label, text: text.trim(), reason })
+}
+
+// The engine shows the reason of a hook's refusal, never the text. Coach and
+// auto-model give the text back, in the prompt box or in the reason: the
+// person has it then, and a line of this mod's would tell them twice.
+async function tellRefused($: $, prompt: string, refused: RefusedReply) {
+  await update($, refusedState, () => refused)
+  if (refused.reason.includes(prompt) || (await $.prompt.read()).text.includes(prompt)) return
+  $.ui.log(`topics: the reply to "${refused.topic}" was not sent (${refused.reason}): ${refused.text}`)
+}
+
+// A prompt went: a reply to the topic of the refused one settles it.
+async function settleRefused($: $, prompt: string) {
+  const refused = await read($, refusedState)
+  if (refused !== null && isReplyTo(refused.topic, prompt)) await update($, refusedState, () => null)
 }
 
 // The prompt waits for the running turn to end: the caller is not held until
@@ -215,7 +240,7 @@ async function submitReply($: $, label: string, text: string) {
 // hook that turn waits on, which the caller's may be.
 async function replyFor($: $, topic: string, text: string) {
   if (!text.trim() || !(await read($, registerState)).some(t => t.label === topic && isOpen(t))) return false
-  $.clock.after(0, () => void submitReply($, topic, text).catch(error => $.ui.log(`topics: a reply was not sent: ${String(error)}`, { to: 'debug' })))
+  $.clock.after(0, () => void submitReply($, topic, text))
   return true
 }
 
@@ -274,7 +299,9 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     await mainStep($, true)
-    return next(e)
+    const r = await next(e)
+    if (r.drop === undefined) await settleRefused($, e.text).catch(() => undefined)
+    return r
   })
 
   // What the event owes is told at the turn's start; the history is compared at its end.

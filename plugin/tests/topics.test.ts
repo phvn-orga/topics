@@ -1,8 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { Plugin } from 'claude-code/testing'
 
-import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, topicFromSaved } from '../hooks/rules'
-import { topicLineText, topicSteps } from '../hooks/row'
-import type { Topic } from '../types'
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, topicFromSaved, waitFrom } from '../hooks/rules'
+import { foldedSummary, topicLineText, topicSteps } from '../hooks/row'
+import type { RefusedReply, Topic } from '../types'
 
 const NOW = 1_800_000_000_000
 const TOOL = 'mcp__topics__track_topics'
@@ -71,6 +72,66 @@ test('a saved topic reads back, and what does not read as one is dropped', () =>
   expect(topicFromSaved('design')).toBeNull()
 })
 
+const ASK = { step: 'Choose the cache', question: 'Redis or in memory?' }
+const applied = (over: Record<string, unknown>) => {
+  const r = applyTopics([], { topics: [sent('design', over)] }, NOW)
+  if ('error' in r) throw new Error(r.error)
+  return r.topics[0]
+}
+
+test('the steps that wait for the person are kept apart from next, in any open state, and go once done or no longer sent', () => {
+  for (const state of ['active', 'awaiting', 'waiting']) expect(applied({ state, asks: [ASK] })).toMatchObject({ asks: [ASK], next: ['more'] })
+  expect(applied({ state: 'done', asks: [ASK] })).not.toHaveProperty('asks')
+  const r = applyTopics([topic('design', { asks: [ASK] })], { topics: [sent('design')] }, NOW)
+  expect('topics' in r && r.topics[0]).not.toHaveProperty('asks')
+  expect(applied({ asks: null })).not.toHaveProperty('asks')
+})
+
+test('an ask without its step or its question is refused, so that the question is not lost', () => {
+  for (const asks of [[{ step: 'Choose' }], [{ step: ' ', question: 'Which?' }], ['Which?'], 'Which?']) {
+    const r = applyTopics([], { topics: [sent('design', { asks })] }, NOW)
+    expect('error' in r && r.error).toContain('asks (a list of { step, question })')
+  }
+})
+
+test('a wait is kept by kind on a waiting topic alone', () => {
+  const wait = { kind: 'ci', repo: 'acme/shop', pr: 58 }
+  expect(applied({ state: 'waiting', waitingOn: 'CI', wait })).toMatchObject({ waitingOn: 'CI', wait })
+  expect(applied({ state: 'active', wait })).not.toHaveProperty('wait')
+  for (const w of [{ kind: 'review', repo: 'acme/shop.js', pr: 1 }, { kind: 'agents' }, { kind: 'run', url: 'https://ci.example/run/1' }, { kind: 'other' }] as const) expect(waitFrom(w)).toEqual(w)
+  expect(waitFrom({ kind: 'agents', repo: 'acme/shop' })).toEqual({ kind: 'agents' })
+})
+
+test('a malformed wait is dropped, the words kept and the call taken', () => {
+  const bad = [null, 'CI', { kind: 'nope' }, { kind: 'ci' }, { kind: 'ci', repo: 'shop', pr: 58 }, { kind: 'review', repo: 'acme/shop', pr: '58' }, { kind: 'ci', repo: 'acme/shop', pr: 0 }, { kind: 'run' }, { kind: 'run', url: 'javascript:alert(1)' }]
+  for (const wait of bad) {
+    const t = applied({ state: 'waiting', waitingOn: 'CI', wait })
+    expect(t?.waitingOn).toBe('CI')
+    expect(t).not.toHaveProperty('wait')
+  }
+})
+
+test('asks and wait read back from a saved register, and what does not read of them is dropped alone', () => {
+  const full = topic('design', { state: 'waiting', waitingOn: 'CI', asks: [ASK], wait: { kind: 'agents' } })
+  expect(topicFromSaved(JSON.parse(JSON.stringify(full)))).toEqual(full)
+  expect(topicFromSaved({ ...topic('design'), asks: [ASK, { step: 'x' }], wait: 'CI' })).toEqual(topic('design', { asks: [ASK] }))
+})
+
+test('the steps that wait for the person show first, with their question; the lines name them', () => {
+  const t = topic('design', { asks: [ASK, { step: 'Set the retention', question: 'How many days?' }] })
+  expect(topicSteps(t).map(x => [x.mark, x.text, x.question])).toEqual([
+    ['◇', 'Choose the cache', 'Redis or in memory?'],
+    ['◇', 'Set the retention', 'How many days?'],
+    ['◼', 'build it', undefined],
+    ['✔', 'the plan is written', undefined],
+  ])
+  expect(foldedSummary(t)).toBe('for you: Choose the cache (+1) · next: build it · 1 done')
+  // Active, the topic goes on: its own step stays on the closed line.
+  expect(topicLineText([t])?.rest).toBe(' · active: build it')
+  expect(topicLineText([{ ...t, state: 'awaiting' }])?.rest).toBe(' · awaiting you: Choose the cache')
+  expect(registerText([t])).toContain('◇ Choose the cache\n    Redis or in memory?')
+})
+
 test('a topic reads as a task list: the step under way, what remains, then its history ticked', () => {
   const steps = topicSteps(topic('design', { history: ['plan written'], next: ['build it', 'test it'] }))
   expect(steps.map(x => `${x.mark} ${x.text}`)).toEqual(['◼ build it', '◻ test it', '✔ plan written'])
@@ -94,7 +155,9 @@ test('a reply names the topic it answers', () => {
 // events the tests raise, and the prompts the mod sends.
 const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   // `rows`: the conversation's rows, each uuid led by `era`, which a compaction or another conversation changes.
-  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[] }
+  // `refuse`: what the engine beneath, or a hook there, does with the next prompts; `box`: the prompt box's draft.
+  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[], refusedReply: undefined as RefusedReply | null | undefined, refuse: null as ((text: string) => { drop: string }) | null, box: '' }
+  const logged: string[] = []
   const submitted: { text: string; asUser?: boolean }[] = []
   const store: Record<string, unknown> = { ...opts.store }
   const session = mock.session(on)
@@ -104,7 +167,10 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('store.delete', (_: any, e: any) => (delete store[e.key], { value: undefined }) as any)
   // What the mod publishes, as another mod reads it.
   on('state.set', { plugin: 'topics', key: 'register' }, (_: any, e: any, next: any) => ((at.register = e.value), next(e)))
-  on('clock.now', () => ({ value: NOW }))
+  on('state.set', { plugin: 'topics', key: 'refusedReply' }, (_: any, e: any, next: any) => ((at.refusedReply = e.value), next(e)))
+  on('ui.log', (_: any, e: any) => (logged.push(e.text), { value: undefined }) as any)
+  on('prompt.read', () => ({ value: { text: at.box, cursor: 0 } }) as any)
+  const clock = mock.clock(on, { now: NOW })
   on('session.id', () => ({ value: at.id }) as any)
   // The conversation's rows: a ranged read gives each its uuid; reading on from a row gone is refused.
   on('session.messages', (_: any, e: any) => {
@@ -118,7 +184,7 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }) as any)
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__topics__${e.name}` } }) as any)
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
-  on('prompt.submit', (_: any, e: any) => (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
+  on('prompt.submit', (_: any, e: any) => at.refuse?.(e.text) ?? (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
   on('ui.focus', () => ({}) as any)
   // The rows the mod told the main thread, as text.
   const told = () => session.appended().map(r => (r.message.content[0] as unknown as { text: string }).text)
@@ -129,7 +195,7 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
     at.era = `summary-${compactions}`
     at.rows = 1
   }
-  return { at, submitted, told, store, compact }
+  return { at, clock, logged, submitted, told, store, compact }
 }
 
 const start = ($: any) => $.session.start({ cwd: '/work/repo', surface: 'terminal', isInteractive: true } as any)
@@ -384,6 +450,126 @@ test('a reply goes out as the person\'s prompt naming the topic, and the input c
   // The mod changes nothing of the topic itself.
   expect(at.register.find(t => t.label === 'design')?.state).toBe('active')
   await b.unmount()
+})
+
+test('an ask and its question are drawn in the open list', async ($, on) => {
+  engine(on)
+  await start($)
+  await track($, [sent('design', { state: 'awaiting', asks: [ASK] })])
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  const text = JSON.stringify(await b.drawn())
+  expect(text).toContain('Choose the cache')
+  expect(text).toContain('Redis or in memory?')
+  await b.unmount()
+})
+
+// Another mod, which replies to a topic through the noun.
+const caller: Plugin = {
+  name: 'caller',
+  register: on => {
+    on('command.run', { command: 'reply' }, async ($, e) => ({ text: String(await $.topics.reply(JSON.parse(e.args))) }))
+  },
+}
+
+test("$.topics.reply sends the band's prompt, and nothing for a topic that is not open or a blank text", { plugins: [caller] }, async ($, on) => {
+  const { clock, submitted } = engine(on)
+  await start($)
+  await seed($)
+  const reply = async (topic: string, text: string) => (await $.command.run({ command: 'reply', args: JSON.stringify({ topic, text }) } as any)).text
+  expect(await reply('nope', 'go')).toBe('false')
+  expect(await reply('finished-topic', 'go')).toBe('false')
+  expect(await reply('design', '  ')).toBe('false')
+  await clock.advance(1)
+  expect(submitted).toEqual([])
+  // Answered before the prompt goes, which the command's own hook would hold back.
+  expect(await reply('design', 'take option B')).toBe('true')
+  await clock.advance(1)
+  expect(submitted).toEqual([{ text: replyPrompt('design', 'take option B'), asUser: true }])
+})
+
+const replyThroughNoun = async ($: any, clock: any, topic: string, text: string) => {
+  const r = await $.command.run({ command: 'reply', args: JSON.stringify({ topic, text }) } as any)
+  await clock.advance(1)
+  return r.text
+}
+
+test('a reply through the noun that is refused is told with its text, and published until a later one to that topic goes', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, logged, submitted } = engine(on)
+  await start($)
+  await track($, [sent('design'), sent('release')])
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  // It answers before the prompt goes, so the refusal comes through the state.
+  expect(await replyThroughNoun($, clock, 'design', ' take option B ')).toBe('true')
+  expect(at.refusedReply).toEqual({ at: NOW, topic: 'design', text: 'take option B', reason: 'a Stop stands' })
+  expect(logged).toEqual(['topics: the reply to "design" was not sent (a Stop stands): take option B'])
+  at.refuse = null
+  await prompt($, 'something else')
+  await replyThroughNoun($, clock, 'release', 'go')
+  expect(at.refusedReply?.topic).toBe('design')
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  expect(at.refusedReply).toBeNull()
+  expect(submitted.at(-1)?.text).toBe(replyPrompt('design', 'take option B'))
+  expect(logged).toHaveLength(1)
+})
+
+test('a reply from the band is told the same when refused, or when sending it throws', async ($, on) => {
+  const { at, logged } = engine(on)
+  await start($)
+  await seed($)
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  const reply = async (text: string) => {
+    await b.press({ key: 'topic-reply-design' } as any)
+    await b.input({ key: 'topic-reply-input', text } as any)
+  }
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await reply('take option B')
+  expect(at.refusedReply).toMatchObject({ topic: 'design', text: 'take option B', reason: 'a Stop stands' })
+  at.refuse = () => {
+    throw new Error('no session')
+  }
+  await reply('take option C')
+  expect(at.refusedReply).toMatchObject({ topic: 'design', text: 'take option C' })
+  expect(at.refusedReply?.reason).not.toBe('')
+  expect(logged).toHaveLength(2)
+  expect(logged[1]).toContain('take option C')
+  await b.unmount()
+})
+
+test('a refused reply that the refusing mod gave back is published, not told again; sent from the box, it is settled', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, logged } = engine(on)
+  await start($)
+  await seed($)
+  // As coach does: the text goes after the draft in the prompt box.
+  at.refuse = text => ((at.box = `a draft\n${text}`), { drop: 'coach: a task is due.' })
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  expect(at.refusedReply).toMatchObject({ topic: 'design', reason: 'coach: a task is due.' })
+  // Sent and refused again, it still waits.
+  await prompt($, at.box)
+  expect(at.refusedReply).not.toBeNull()
+  at.refuse = null
+  await prompt($, at.box)
+  expect(at.refusedReply).toBeNull()
+  // Or, where no box takes it, the reason carries it.
+  at.box = ''
+  at.refuse = text => ({ drop: `coach: a task is due. Not sent: ${text}` })
+  await replyThroughNoun($, clock, 'design', 'take option C')
+  expect(at.refusedReply).toMatchObject({ text: 'take option C' })
+  expect(logged).toEqual([])
+})
+
+test('a refused reply does not follow into another conversation', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await seed($)
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  expect(at.refusedReply).not.toBeNull()
+  at.id = 's2'
+  at.refuse = null
+  await prompt($, 'hello')
+  expect(at.refusedReply).toBeNull()
 })
 
 // Esc raises ui.key, which a test's $ cannot raise: the empty reply alone is covered.

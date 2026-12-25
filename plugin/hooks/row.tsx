@@ -36,17 +36,22 @@ export const topicLineText = (topics: readonly Topic[]): { mark: string; color: 
   const latest = latestTopic(topics)
   if (!latest) return null
   const s = STATE_MARK[latest.state]
-  const detail = latest.next[0] ? `${stateWord(latest)}: ${latest.next[0]}` : stateWord(latest)
+  const step = (latest.state === 'awaiting' ? latest.asks?.[0]?.step : undefined) ?? latest.next[0]
+  const detail = step ? `${stateWord(latest)}: ${step}` : stateWord(latest)
   const others = topics.filter(t => t !== latest && isOpen(t)).length
   return { mark: s.mark, color: s.color, label: latest.label, rest: ` · ${detail}${others > 0 ? ` · +${others} open` : ''}` }
 }
 
 // A step as Claude Code draws its task list: done ticked and struck through,
-// the step under way filled, the ones after it hollow.
-const STEP = { done: '✔', current: '◼', pending: '◻' }
+// the step under way filled, the ones after it hollow. A step that waits for
+// the person takes the mark of an awaiting topic.
+const STEP = { done: '✔', current: '◼', pending: '◻', ask: STATE_MARK.awaiting.mark }
 
-/** A topic's steps, in order: what remains, the first of it under way while the topic is active, then its history. */
-export const topicSteps = (t: Topic): { mark: string; text: string; kind: 'done' | 'current' | 'pending' }[] => [
+type Step = { mark: string; text: string; kind: 'done' | 'current' | 'pending' | 'ask'; question?: string }
+
+/** A topic's steps, in order: what waits for the person, what remains, the first of it under way while the topic is active, then its history. */
+export const topicSteps = (t: Topic): Step[] => [
+  ...(t.asks ?? []).map(a => ({ mark: STEP.ask, text: a.step, kind: 'ask' as const, question: a.question })),
   ...t.next.map((text, i) =>
     i === 0 && t.state === 'active' ? { mark: STEP.current, text, kind: 'current' as const } : { mark: STEP.pending, text, kind: 'pending' as const },
   ),
@@ -56,9 +61,11 @@ export const topicSteps = (t: Topic): { mark: string; text: string; kind: 'done'
 /** Whether a topic shows folded, on its heading's line alone: as the person set it, else done ones folded. */
 export const isFolded = (t: Topic, folded: Readonly<Record<string, boolean>>) => folded[t.label] ?? t.state === 'done'
 
-/** A folded topic's summary, after its heading: the next step and how many are done. */
+const firstOf = (name: string, steps: readonly string[]) => (steps[0] ? `${name}: ${steps[0]}${steps.length > 1 ? ` (+${steps.length - 1})` : ''}` : null)
+
+/** A folded topic's summary, after its heading: the first step that waits for the person, the next one, and how many are done. */
 export const foldedSummary = (t: Topic) =>
-  [t.next[0] ? `next: ${t.next[0]}${t.next.length > 1 ? ` (+${t.next.length - 1})` : ''}` : null, t.history.length > 0 ? `${t.history.length} done` : null]
+  [firstOf('for you', (t.asks ?? []).map(a => a.step)), firstOf('next', t.next), t.history.length > 0 ? `${t.history.length} done` : null]
     .filter(Boolean)
     .join(' · ')
 
@@ -93,15 +100,22 @@ export type ListActs = {
   send: (label: string, text: string) => void
 }
 
-const drawStep = ({ Box, Text }: Elements, step: ReturnType<typeof topicSteps>[number], key: string) => (
+const STEP_COLOR: Record<Step['kind'], string> = { done: DIM, current: BULLET, pending: INK, ask: YELLOW }
+
+const drawStep = ({ Box, Text }: Elements, step: Step, key: string) => (
   <Box key={key} flexDirection="row">
     <Box flexShrink={0} width={5}>
-      <Text color={step.kind === 'done' ? DIM : step.kind === 'current' ? BULLET : INK}>{`  ${step.mark} `}</Text>
+      <Text color={STEP_COLOR[step.kind]}>{`  ${step.mark} `}</Text>
     </Box>
-    <Box flexGrow={1} flexShrink={1}>
+    <Box flexGrow={1} flexShrink={1} flexDirection="column">
       <Text wrap="wrap" color={step.kind === 'done' ? DIM : INK} strikethrough={step.kind === 'done'} bold={step.kind === 'current'}>
         {step.text}
       </Text>
+      {step.question !== undefined && (
+        <Text wrap="wrap" color={YELLOW}>
+          {step.question}
+        </Text>
+      )}
     </Box>
   </Box>
 )

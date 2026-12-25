@@ -1,11 +1,21 @@
-// What the topics mod publishes. `register` is read by other mods (auto-model)
-// and by the Orca companion: keep that key and the Topic shape stable. The
-// other keys are the mod's own.
+// What the topics mod publishes, and its noun `$.topics`. `register` is read by
+// other mods (auto-model) and by the Orca companion, which reads `refusedReply`
+// too: keep both keys and their shapes stable. The other keys are the mod's own.
 
 export type ModelName = 'haiku' | 'sonnet' | 'opus' | 'fable'
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-/** `awaiting`: on the person; `waiting`: on something outside (CI, a review), named in `waitingOn`. */
+/** `awaiting`: on the person; `waiting`: on something outside (CI, a review), in words in `waitingOn` and by kind in `wait`. */
 export type TopicState = 'active' | 'awaiting' | 'waiting' | 'done'
+
+/** A step that waits for the person, and the question they answer to free it. */
+export type TopicAsk = { step: string; question: string }
+
+/** What a `waiting` topic waits on, by kind; `repo` is `owner/name`, `agents` the session's own subagents and workflows, `run` one elsewhere. */
+export type TopicWait =
+  | { kind: 'ci' | 'review'; repo: string; pr: number }
+  | { kind: 'agents' }
+  | { kind: 'run'; url: string }
+  | { kind: 'other' }
 
 /** A piece of work of the conversation, as the main thread last sent it. */
 export type Topic = {
@@ -14,12 +24,16 @@ export type Topic = {
   state: TopicState
   /** The steps done, oldest first: each call adds the ones its turn finished. */
   history: string[]
-  /** The steps that remain, the next one first; empty once done. */
+  /** The steps that remain for the agent, the next one first; empty once done. */
   next: string[]
+  /** The steps that wait for the person, whatever the open state; absent without any. */
+  asks?: TopicAsk[]
   /** The model and effort the remaining work calls for. */
   model: ModelName
   effort: Effort
   waitingOn?: string
+  /** Absent when the agent gave none, or one that does not read. */
+  wait?: TopicWait
   /** When the main thread last changed it (ms). */
   updatedAt: number
 }
@@ -46,12 +60,46 @@ export type TopicsConversation = {
   head: string | null
 }
 
+/**
+ * The last reply to a topic whose prompt was refused (a mod, a settings hook,
+ * a Stop) or failed to send, with the person's text. Null once a later reply
+ * to that topic goes, or in another conversation.
+ */
+export type RefusedReply = {
+  /** When it was refused (ms). */
+  at: number
+  /** The topic's label. */
+  topic: string
+  text: string
+  /** Why, in the words of what refused it. */
+  reason: string
+}
+
+/** `$.topics`, for whoever shows the register elsewhere. */
+export type Topics = {
+  /**
+   * Sends the person's reply to a topic, as the band's reply button does: a
+   * prompt of theirs naming the topic, which starts a turn once the session is
+   * idle. False, and nothing sent, when no open topic has that label or the
+   * text is blank. The answer does not wait for the prompt to enter: one
+   * refused after it shows in the state's `refusedReply`.
+   *
+   * @example
+   * await $.topics.reply({ topic: topic.label, text: 'take option B' })
+   */
+  reply: (request: { topic: string; text: string }) => Promise<boolean>
+}
+
 declare module 'claude-code' {
+  interface EngineInterface {
+    topics: Topics
+  }
   interface PluginState {
     topics: {
       register: Topic[]
       view: Shaped<TopicsView>
       conversation: Shaped<TopicsConversation>
+      refusedReply: RefusedReply | null
     }
   }
 }

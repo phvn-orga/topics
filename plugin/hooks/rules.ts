@@ -34,13 +34,14 @@ const isEffort = (v: unknown): v is Effort => typeof v === 'string' && (EFFORTS 
 const WAIT_SCHEMA = {
   type: 'object',
   properties: {
-    kind: { type: 'string', enum: ['ci', 'review', 'agents', 'run', 'other'] },
+    kind: { type: 'string', enum: ['ci', 'review', 'agents', 'run', 'approval', 'other'] },
     repo: { type: 'string' },
     pr: { type: 'integer' },
     url: { type: 'string' },
+    request: { type: 'integer' },
   },
   required: ['kind'],
-  description: "What a waiting topic waits on. ci, review: with repo (owner/name) and pr; agents: your subagents or workflows; run: one elsewhere, with url; other.",
+  description: "What a waiting topic waits on. ci, review: with repo (owner/name) and pr; agents: your subagents or workflows; run: one elsewhere, with url; approval: a request you filed with the approvals tool, with request (its number), and no ask for it in asks; its answer arrives as a prompt naming it, and approved or refused the topic then moves on; other.",
 }
 
 /** The tool the main thread keeps its topics with: its name, what it is told, its input. */
@@ -50,7 +51,7 @@ export const TOOL = {
     'Keep the register of the topics of this conversation: the pieces of work under way (a design, a feature, an investigation, a review), what you did and what remains.',
     'Call it at the end of every turn that opened, advanced, paused or closed a topic, before your final answer; skip it for a turn that only answered a side question.',
     'Send only the topics this turn changed, each whole: a topic is found by its label, so copy an existing label exactly.',
-    "For each: state (active: you work on it; awaiting: it waits for the user, ask the question in your answer and give it in asks; waiting: it waits on something outside, such as CI, a review or a merge, named in waitingOn and typed in wait; done: nothing remains); done: the steps THIS turn finished, short and concrete, added to the topic's history (empty if none); next: every step that remains for you, the next one first, as a short task list (empty when done); asks: the steps that wait for the user, in any open state, each with its question, left out of next; and model and effort: the level the REMAINING work calls for, not the topic as a whole. A design left with a pull request to merge is haiku low.",
+    "For each: state (active: you work on it; awaiting: it waits for the user, ask the question in your answer and give it in asks. A step whose approval you requested with the approvals tool is not awaiting: the request already asks, so the topic is waiting, with wait { kind: 'approval', request }; waiting: it waits on something outside, such as CI, a review or a merge, named in waitingOn and typed in wait; done: nothing remains); done: the steps THIS turn finished, short and concrete, added to the topic's history (empty if none); next: every step that remains for you, the next one first, as a short task list (empty when done); asks: the steps that wait for the user, in any open state, each with its question, left out of next; and model and effort: the level the REMAINING work calls for, not the topic as a whole. A design left with a pull request to merge is haiku low.",
     'To take a topic out of the register altogether (one opened by mistake, or the user asks), send its label with remove: true; a finished topic is done, not removed.',
     'The person sees the register and may reply to a topic: the reply arrives as a prompt naming it. Update that topic yourself from what the reply says.',
   ].join(' '),
@@ -70,7 +71,7 @@ export const TOOL = {
             asks: {
               type: 'array',
               items: { type: 'object', properties: { step: { type: 'string' }, question: { type: 'string' } }, required: ['step', 'question'] },
-              description: 'The steps that wait for the user; at least one when awaiting.',
+              description: 'The steps that wait for the user; at least one when awaiting. None for an approval requested with the approvals tool.',
             },
             model: { type: 'string', enum: [...MODELS] },
             effort: { type: 'string', enum: [...EFFORTS] },
@@ -120,9 +121,10 @@ const asksFrom = (v: unknown): TopicAsk[] => (Array.isArray(v) ? v : []).map(ask
 
 /** What a topic waits on, by kind; null for what does not read: the words of `waitingOn` are then all there is. */
 export const waitFrom = (v: unknown): TopicWait | null => {
-  const { kind, repo, pr, url } = (v ?? {}) as Record<string, unknown>
+  const { kind, repo, pr, url, request } = (v ?? {}) as Record<string, unknown>
   if (kind === 'agents' || kind === 'other') return { kind }
   if (kind === 'run') return typeof url === 'string' && /^https?:\/\/\S+$/.test(url) ? { kind, url } : null
+  if (kind === 'approval') return typeof request === 'number' && Number.isInteger(request) && request >= 1 ? { kind, request } : null
   if (kind !== 'ci' && kind !== 'review') return null
   if (typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo) || typeof pr !== 'number' || !Number.isInteger(pr) || pr < 1) return null
   return { kind, repo, pr }
@@ -221,8 +223,11 @@ export const topicsOrder = (topics: readonly Topic[]): Topic[] => {
 }
 
 /** A state as a word: what the person reads. */
-export const stateWord = (t: Topic) =>
-  t.state === 'awaiting' ? 'awaiting you' : t.state === 'waiting' && t.waitingOn ? `waiting on ${t.waitingOn}` : t.state
+export const stateWord = (t: Topic) => {
+  if (t.state === 'awaiting') return 'awaiting you'
+  const on = t.waitingOn ?? (t.wait?.kind === 'approval' ? `approval ${t.wait.request}` : undefined)
+  return t.state === 'waiting' && on ? `waiting on ${on}` : t.state
+}
 
 /**
  * How the session entered another conversation, from what `session.load`

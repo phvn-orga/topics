@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
-import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, topicFromSaved, waitFrom } from '../hooks/rules'
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
 import { foldedSummary, topicLineText, topicSteps } from '../hooks/row'
 import type { RefusedReply, Topic } from '../types'
 
@@ -100,6 +100,14 @@ test('a wait is kept by kind on a waiting topic alone', () => {
   expect(applied({ state: 'active', wait })).not.toHaveProperty('wait')
   for (const w of [{ kind: 'review', repo: 'acme/shop.js', pr: 1 }, { kind: 'agents' }, { kind: 'run', url: 'https://ci.example/run/1' }, { kind: 'other' }] as const) expect(waitFrom(w)).toEqual(w)
   expect(waitFrom({ kind: 'agents', repo: 'acme/shop' })).toEqual({ kind: 'agents' })
+})
+
+test('a wait on an approval names its request, and says so when no words do', () => {
+  const wait = { kind: 'approval', request: 2 } as const
+  expect(applied({ state: 'waiting', wait })).toMatchObject({ wait })
+  for (const w of [{ kind: 'approval' }, { kind: 'approval', request: 0 }, { kind: 'approval', request: '2' }]) expect(waitFrom(w)).toBeNull()
+  expect(stateWord(topic('design', { state: 'waiting', wait }))).toBe('waiting on approval 2')
+  expect(stateWord(topic('design', { state: 'waiting', waitingOn: 'the release', wait }))).toBe('waiting on the release')
 })
 
 test('a malformed wait is dropped, the words kept and the call taken', () => {

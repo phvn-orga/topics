@@ -1,6 +1,6 @@
 {
   "name": "topics",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Keeps a register of the conversation's topics: what is under way, what is done, what remains, and lets the person reply to a topic.",
   "license": "MIT",
   "types": "./types/index.d.ts"

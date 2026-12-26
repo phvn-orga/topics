@@ -51,6 +51,7 @@ For other mods. The `register` and `refusedReply` keys and their shapes are stab
 | `ci`, `review` | The CI or the review of a pull request | `repo` (`owner/name`), `pr` |
 | `agents` | The session's own subagents or workflows | |
 | `run` | A run elsewhere | `url` |
+| `approval` | A request filed with the [approvals](https://github.com/phvn-orga/approvals) mod. The topic moves on once it is answered. | `request` (its number) |
 | `other` | Anything else | |
 
 A `wait` the agent filled wrong is dropped and the words stay. Mods that must stay optional read `$.state` and follow it with a `state.set` hook, as auto-model does.

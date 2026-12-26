@@ -10,11 +10,12 @@ export type TopicState = 'active' | 'awaiting' | 'waiting' | 'done'
 /** A step that waits for the person, and the question they answer to free it. */
 export type TopicAsk = { step: string; question: string }
 
-/** What a `waiting` topic waits on, by kind; `repo` is `owner/name`, `agents` the session's own subagents and workflows, `run` one elsewhere. */
+/** What a `waiting` topic waits on, by kind; `repo` is `owner/name`, `agents` the session's own subagents and workflows, `run` one elsewhere, `approval` a request of the approvals mod by its id. */
 export type TopicWait =
   | { kind: 'ci' | 'review'; repo: string; pr: number }
   | { kind: 'agents' }
   | { kind: 'run'; url: string }
+  | { kind: 'approval'; request: number }
   | { kind: 'other' }
 
 /** A piece of work of the conversation, as the main thread last sent it. */

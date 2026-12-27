@@ -632,6 +632,44 @@ test('a reply sent during a turn stays on its topic until the agent has read it 
   expect((store['register:s1'] as any).topics[0]).not.toHaveProperty('replies')
 })
 
+test('a reply that enters once the session is in another conversation leaves the topics there alone', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('design')])
+  const endTurn = runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  at.id = 's2'
+  await prompt($, 'hello')
+  await track($, [sent('design')])
+  const before = at.register
+  await endTurn()
+  expect(at.register).toEqual(before)
+})
+
+test('a reply sent before the mod noticed another conversation writes nothing of the last one there', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, logged, store } = engine(on, { store: { 'register:s2': { topics: [topic('release')], at: NOW } } })
+  await start($)
+  await track($, [sent('design')])
+  // A resume whose session.load the mod missed.
+  at.id = 's2'
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  expect((store['register:s2'] as any).topics.map((t: Topic) => t.label)).toEqual(['release'])
+  await prompt($, 'hello')
+  expect(at.register.map(t => t.label)).toEqual(['release'])
+  expect(logged).toEqual([])
+})
+
+test('a reply that enters before the mod noticed another conversation writes nothing of the last one there', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, store } = engine(on, { store: { 'register:s2': { topics: [topic('release')], at: NOW } } })
+  await start($)
+  await track($, [sent('design')])
+  const endTurn = runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  at.id = 's2'
+  await endTurn()
+  expect((store['register:s2'] as any).topics.map((t: Topic) => t.label)).toEqual(['release'])
+})
+
 test('of two replies, an update takes away the one read and leaves the other', { plugins: [caller] }, async ($, on) => {
   const { at, clock } = engine(on)
   await start($)
@@ -716,6 +754,11 @@ test('a topic replied to reads answered, with the text, for the person and not f
   expect(registerText([t])).toContain('design · answered')
   expect(registerText([t])).toContain('↩ take\noption B')
   expect(reminder([t])).toContain('"design" (awaiting)')
+  // A long one is cut where the topic stands on one line, and whole among its steps.
+  const long = topic('design', { replies: [reply('x'.repeat(5000))] })
+  expect(topicLineText([long])!.rest.length).toBeLessThan(250)
+  expect(foldedSummary(long).length).toBeLessThan(250)
+  expect(topicSteps(long)[0]?.text).toHaveLength(5000)
   // Closed by an agent that has not read it, it is done.
   expect(stateWord({ ...t, state: 'done' })).toBe('done')
 })

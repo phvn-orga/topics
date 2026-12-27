@@ -32,6 +32,13 @@ const STATE_MARK: Record<Topic['state'], { mark: string; color: string }> = {
 // One the person answered is the agent's to move.
 const markOf = (t: Topic) => STATE_MARK[isAnswered(t) ? 'active' : t.state]
 
+const REPLY_LINE_MAX = 200
+/** The person's last reply on one line, cut: it can be of any length. */
+const replyLine = (t: Topic) => {
+  const text = t.replies!.at(-1)!.text.replace(/\s+/g, ' ')
+  return text.length > REPLY_LINE_MAX ? `${text.slice(0, REPLY_LINE_MAX - 1)}…` : text
+}
+
 const capital = (s: string) => `${s[0]?.toUpperCase() ?? ''}${s.slice(1)}`
 
 /** The closed row's line: the topic last changed, what remains of it, and how many others are open. */
@@ -39,7 +46,7 @@ export const topicLineText = (topics: readonly Topic[]): { mark: string; color: 
   const latest = latestTopic(topics)
   if (!latest) return null
   const s = markOf(latest)
-  const step = isAnswered(latest) ? latest.replies!.at(-1)!.text.replace(/\s+/g, ' ') : ((latest.state === 'awaiting' ? latest.asks?.[0]?.step : undefined) ?? latest.next[0])
+  const step = isAnswered(latest) ? replyLine(latest) : ((latest.state === 'awaiting' ? latest.asks?.[0]?.step : undefined) ?? latest.next[0])
   const detail = step ? `${stateWord(latest)}: ${step}` : stateWord(latest)
   const others = topics.filter(t => t !== latest && isOpen(t)).length
   return { mark: s.mark, color: s.color, label: latest.label, rest: ` · ${detail}${others > 0 ? ` · +${others} open` : ''}` }
@@ -69,7 +76,7 @@ const firstOf = (name: string, steps: readonly string[]) => (steps[0] ? `${name}
 
 /** A folded topic's summary, after its heading: the person's last reply, else the first step that waits for them, the next one, and how many are done. */
 export const foldedSummary = (t: Topic) =>
-  [isAnswered(t) ? t.replies!.at(-1)!.text.replace(/\s+/g, ' ') : firstOf('for you', (t.asks ?? []).map(a => a.step)), firstOf('next', t.next), t.history.length > 0 ? `${t.history.length} done` : null]
+  [isAnswered(t) ? replyLine(t) : firstOf('for you', (t.asks ?? []).map(a => a.step)), firstOf('next', t.next), t.history.length > 0 ? `${t.history.length} done` : null]
     .filter(Boolean)
     .join(' · ')
 

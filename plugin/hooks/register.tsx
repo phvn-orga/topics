@@ -225,8 +225,17 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
 
 // ---- Replying ----
 
-// Kept on its topic from the moment it is sent; null when the topic is not open.
+// Whether the register is of the conversation the session is in: a swap whose
+// session.load this mod missed is noticed at the next prompt only, and a save
+// before that would write the last conversation's topics over the new one's.
+async function isCurrent($: $) {
+  return (await read($, conversationState)).id === (await $.session.id())
+}
+
+// Kept on its topic from the moment it is sent; null when the topic is not
+// open, or is of a conversation the session has left.
 async function keepReply($: $, label: string, text: string): Promise<TopicReply | null> {
+  if (!(await isCurrent($))) return null
   const now = await $.clock.now()
   let kept: TopicReply | null = null
   await update($, registerState, topics => {
@@ -238,26 +247,25 @@ async function keepReply($: $, label: string, text: string): Promise<TopicReply 
   return kept
 }
 
-// The prompt entered, so the agent reads the reply, or was refused. In another
-// conversation since, its topics are not these ones.
-async function settleKept($: $, id: string | null, label: string, { at }: TopicReply, isRefused: boolean) {
-  if ((await read($, conversationState)).id !== id) return
+// The prompt entered, so the agent reads the reply, or was refused. A branch
+// since carried the reply under another session id; any other conversation
+// holds no reply of that time, and is left as it is.
+async function settleKept($: $, label: string, { at }: TopicReply, isRefused: boolean) {
   const readAt = isRefused ? null : await $.clock.now()
   await update($, registerState, topics => settleReply(topics, label, at, readAt))
-  await saveNow($)
+  if (await isCurrent($)) await saveNow($)
 }
 
 // The person's words, sent as their own, naming the topic: the agent updates it
 // with the tool. The prompt waits for the running turn to end, and the call
 // answers when it enters, as the first of a turn.
 async function submitReply($: $, label: string, text: string, kept: TopicReply | null) {
-  const { id } = await read($, conversationState)
   const prompt = replyPrompt(label, text)
   const reason = await $.prompt.submit({ text: prompt, asUser: true, consent: 'Replied to a topic' }).then(
     r => r.drop,
     error => String(error),
   )
-  if (kept) await settleKept($, id, label, kept, reason !== undefined)
+  if (kept) await settleKept($, label, kept, reason !== undefined)
   // This mod's own prompt.submit hook may not hear its own prompt: settled here too.
   if (reason === undefined) await settleRefused($, prompt)
   else await tellRefused($, prompt, { at: await $.clock.now(), topic: label, text: text.trim(), reason })

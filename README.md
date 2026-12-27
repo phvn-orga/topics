@@ -23,7 +23,7 @@ Closed, the row shows the latest topic. Select it to open the list. Each topic h
 
 ## Replying to a topic
 
-Each open topic has a reply button that opens an input (Esc or an empty reply cancels). The reply is sent as a prompt that starts a turn at once and names the topic it answers. The mod never edits a topic itself: the agent updates the register from what you said. A reply that is refused (by another mod, a settings hook or a Stop) is shown in the transcript with its text and the reason, unless what refused it already gave the text back.
+Each open topic has a reply button that opens an input (Esc or an empty reply cancels). The reply is sent as a prompt that starts a turn at once and names the topic it answers. A topic you replied to reads `answered`, with your text, until the agent has read the reply and updated the topic. An update made before that leaves it `answered`. The mod changes nothing else of a topic: the agent updates the register from what you said. A reply that is refused (by another mod, a settings hook or a Stop) is shown in the transcript with its text and the reason, unless what refused it already gave the text back. So is one the session closed on before the agent read it, when you resume the conversation.
 
 ## Command
 
@@ -39,10 +39,12 @@ For other mods. The `register` and `refusedReply` keys and their shapes are stab
 
 | Key | Content |
 | --- | --- |
-| `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `updatedAt` |
-| `refusedReply` | The last reply that was refused or failed to send, as `{ at, topic, text, reason }`; null once a later reply to that topic goes, or in another conversation |
+| `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `replies?`, `updatedAt` |
+| `refusedReply` | The last reply that was refused, failed to send or was lost with a closed session, as `{ at, topic, text, reason }`; null once a later reply to that topic goes, or in another conversation |
 | `view` | Whether the list is open, which topics are folded, the topic a reply is typed for |
 | `conversation` | Whether the agent was told, a pending re-tell, the head of the history used to detect compaction |
+
+`replies` lists the person's replies the agent has yet to take into account, as `{ text, at, readAt }`, `readAt` null until the agent reads it. An open topic that has some is answered, whatever its `state`.
 
 `asks` lists the steps that wait for the person, as `{ step, question }`, apart from `next`, which holds the agent's own. `waitingOn` says in words what a `waiting` topic waits on, and `wait` says it by kind:
 

@@ -1,9 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
-import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, applyTopics, entered, registerText, replyPrompt, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, addReply, applyTopics, entered, registerText, reminder, replyPrompt, settleReply, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
 import { foldedSummary, topicLineText, topicSteps } from '../hooks/row'
-import type { RefusedReply, Topic } from '../types'
+import type { RefusedReply, Topic, TopicReply } from '../types'
 
 const NOW = 1_800_000_000_000
 const TOOL = 'mcp__topics__track_topics'
@@ -163,8 +163,8 @@ test('a reply names the topic it answers', () => {
 // events the tests raise, and the prompts the mod sends.
 const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   // `rows`: the conversation's rows, each uuid led by `era`, which a compaction or another conversation changes.
-  // `refuse`: what the engine beneath, or a hook there, does with the next prompts; `box`: the prompt box's draft.
-  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[], refusedReply: undefined as RefusedReply | null | undefined, refuse: null as ((text: string) => { drop: string }) | null, box: '' }
+  // `refuse`: what the engine beneath, or a hook there, does with the next prompts; `hold`: the running turn a mod's prompt waits on; `box`: the prompt box's draft.
+  const at = { id: 's1', count: 0, rows: 1, era: 'e0', register: [] as Topic[], refusedReply: undefined as RefusedReply | null | undefined, refuse: null as ((text: string) => { drop: string }) | null, hold: null as Promise<void> | null, box: '' }
   const logged: string[] = []
   const submitted: { text: string; asUser?: boolean }[] = []
   const store: Record<string, unknown> = { ...opts.store }
@@ -192,7 +192,7 @@ const engine = (on: any, opts: { store?: Record<string, unknown> } = {}) => {
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }) as any)
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__topics__${e.name}` } }) as any)
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
-  on('prompt.submit', (_: any, e: any) => at.refuse?.(e.text) ?? (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
+  on('prompt.submit', async (_: any, e: any) => (e.origin?.kind !== 'composer' && (await at.hold), at.refuse?.(e.text)) ?? (submitted.push({ text: e.text, asUser: e.origin?.asUser }), { text: e.text }))
   on('ui.focus', () => ({}) as any)
   // The rows the mod told the main thread, as text.
   const told = () => session.appended().map(r => (r.message.content[0] as unknown as { text: string }).text)
@@ -591,5 +591,150 @@ test('an empty reply cancels it, sending nothing', async ($, on) => {
   await b.input({ key: 'topic-reply-input', text: '   ' } as any)
   expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
   expect(submitted).toEqual([])
+  await b.unmount()
+})
+
+// ---- The replies kept on their topic ----
+
+// A turn that runs until `end`: a reply sent meanwhile waits for it.
+const runningTurn = (at: { hold: Promise<void> | null }, clock: any) => {
+  let end = () => {}
+  at.hold = new Promise(resolve => (end = resolve))
+  return async () => {
+    at.hold = null
+    end()
+    await clock.settle()
+  }
+}
+const repliesOf = (topics: readonly Topic[], label = 'design') => topics.find(t => t.label === label)?.replies
+const reply = (text: string, over: Partial<TopicReply> = {}): TopicReply => ({ text, at: NOW, readAt: null, ...over })
+
+test('a reply sent during a turn stays on its topic until the agent has read it and updated the topic', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, store } = engine(on)
+  await start($)
+  await track($, [sent('design', { state: 'awaiting', asks: [ASK] }), sent('release')])
+  const endTurn = runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', ' take option B ')
+  expect(repliesOf(at.register)).toEqual([reply('take option B')])
+  // The agent's own fields stay as it left them.
+  expect(at.register[0]).toMatchObject({ state: 'awaiting', asks: [ASK], updatedAt: NOW })
+  // Updated by an agent that has not read it.
+  await track($, [sent('design', { state: 'awaiting', asks: [ASK] })])
+  expect(repliesOf(at.register)).toHaveLength(1)
+  await endTurn()
+  expect(repliesOf(at.register)?.[0]?.readAt).toBeGreaterThanOrEqual(NOW)
+  expect(repliesOf((store['register:s1'] as any).topics)).toEqual(repliesOf(at.register))
+  // Another topic's update is not about it.
+  await track($, [sent('release')])
+  expect(repliesOf(at.register)).toHaveLength(1)
+  await track($, [sent('design')])
+  expect(at.register[0]).not.toHaveProperty('replies')
+  expect((store['register:s1'] as any).topics[0]).not.toHaveProperty('replies')
+})
+
+test('of two replies, an update takes away the one read and leaves the other', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('design')])
+  await replyThroughNoun($, clock, 'design', 'first')
+  const endTurn = runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', 'second')
+  expect(repliesOf(at.register)?.map(r => [r.text, r.readAt === null])).toEqual([['first', false], ['second', true]])
+  await track($, [sent('design')])
+  expect(repliesOf(at.register)?.map(r => r.text)).toEqual(['second'])
+  await endTurn()
+  await track($, [sent('design')])
+  expect(repliesOf(at.register)).toBeUndefined()
+})
+
+test('two replies sent at the same moment are told apart', () => {
+  const one = addReply([topic('design')], 'design', 'a', NOW)!
+  const two = addReply(one.topics, 'design', 'b', NOW)!
+  expect(settleReply(two.topics, 'design', one.reply.at, null)[0]?.replies).toEqual([reply('b', { at: NOW + 1 })])
+  expect(addReply([topic('design', { state: 'done' })], 'design', 'a', NOW)).toBeNull()
+})
+
+test('a refused reply leaves its topic', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, store } = engine(on)
+  await start($)
+  await track($, [sent('design')])
+  const endTurn = runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  expect(repliesOf(at.register)).toHaveLength(1)
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await endTurn()
+  expect(repliesOf(at.register)).toBeUndefined()
+  expect(repliesOf((store['register:s1'] as any).topics)).toBeUndefined()
+  expect(at.refusedReply).toMatchObject({ topic: 'design', text: 'take option B' })
+})
+
+const resumed = (on: any, replies: TopicReply[]) => {
+  const e = engine(on, { store: { 'register:s1': { topics: [topic('design', { state: 'awaiting', asks: [ASK], replies })], at: NOW } } })
+  e.at.count = 12
+  return e
+}
+
+test('a reply read before the session closed is still there after a resume, until the topic is updated', async ($, on) => {
+  const { at } = resumed(on, [reply('take option B', { readAt: NOW })])
+  await start($)
+  expect(repliesOf(at.register)).toEqual([reply('take option B', { readAt: NOW })])
+  expect(at.refusedReply ?? null).toBeNull()
+  await track($, [sent('design')])
+  expect(repliesOf(at.register)).toBeUndefined()
+})
+
+test('a reply the session closed on before the agent read it comes back as not sent after a resume', async ($, on) => {
+  const { at, logged, store, submitted } = resumed(on, [reply('take option B'), reply('and test it', { at: NOW + 1 })])
+  await start($)
+  expect(at.register[0]).toMatchObject({ label: 'design', state: 'awaiting', asks: [ASK] })
+  expect(repliesOf(at.register)).toBeUndefined()
+  expect(repliesOf((store['register:s1'] as any).topics)).toBeUndefined()
+  expect(at.refusedReply).toEqual({ at: NOW, topic: 'design', text: 'take option B\n\nand test it', reason: 'the session closed before the agent read it' })
+  expect(logged).toHaveLength(1)
+  expect(logged[0]).toContain('and test it')
+  expect(submitted).toEqual([])
+})
+
+test('after a reload of the mod, a reply still waiting ends with the next update', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('design')])
+  runningTurn(at, clock)
+  await replyThroughNoun($, clock, 'design', 'take option B')
+  await start($)
+  expect(repliesOf(at.register)).toHaveLength(1)
+  await track($, [sent('design')])
+  expect(repliesOf(at.register)).toBeUndefined()
+})
+
+test('a topic replied to reads answered, with the text, for the person and not for the agent', () => {
+  const t = topic('design', { state: 'awaiting', asks: [ASK], replies: [reply('take\noption B')] })
+  expect(stateWord(t)).toBe('answered')
+  expect(topicLineText([t])?.rest).toBe(' · answered: take option B')
+  expect(foldedSummary(t)).toBe('take option B · next: build it · 1 done')
+  expect(topicSteps(t).map(x => x.mark)).toEqual(['◇', '↩', '◻', '✔'])
+  expect(registerText([t])).toContain('design · answered')
+  expect(registerText([t])).toContain('↩ take\noption B')
+  expect(reminder([t])).toContain('"design" (awaiting)')
+  // Closed by an agent that has not read it, it is done.
+  expect(stateWord({ ...t, state: 'done' })).toBe('done')
+})
+
+test('the band shows a topic as answered once replied to from it', async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('design', { state: 'awaiting', asks: [ASK] })])
+  runningTurn(at, clock)
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-reply-design' } as any)
+  void b.input({ key: 'topic-reply-input', text: 'take option B' } as any)
+  await clock.settle()
+  const text = JSON.stringify(await b.drawn())
+  expect(text).toContain('answered')
+  expect(text).toContain('take option B')
+  expect(text).not.toContain('awaiting you')
+  // Another reply can follow.
+  expect(await b.find({ type: 'Button', key: 'topic-reply-design' } as any)).toBeDefined()
   await b.unmount()
 })

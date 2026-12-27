@@ -3,9 +3,9 @@
 // mod's state for whoever reads it (auto-model, the Orca companion), saved per
 // conversation for a resume, and drawn as a band row (row.tsx) from which the
 // person replies to a topic, as another mod does for them through
-// `$.topics.reply`. The mod never changes a topic itself: a reply
-// goes out as a prompt naming the topic, and the agent updates it with the
-// tool, so it knows of every change.
+// `$.topics.reply`. A reply goes out as a prompt naming the topic, and stays
+// on it until the agent has read it and updated the topic with the tool: the
+// mod changes nothing else of a topic, so the agent knows of every change.
 //
 // The instruction to keep the register is told once per conversation, and
 // again after a compaction or at a resume, which summarize away or predate the
@@ -14,9 +14,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { INSTRUCTION, KEEP_MS, TOOL, applyTopics, entered, isOpen, isReplyTo, recoveryText, registerText, reminder, replyPrompt, topicFromSaved } from './rules'
+import { INSTRUCTION, KEEP_MS, TOOL, addReply, applyTopics, entered, isReplyTo, recoveryText, registerText, reminder, replyPrompt, settleReply, takeUnread, topicFromSaved } from './rules'
 import { REPLY_INPUT, drawLine, drawList, isFolded } from './row'
-import type { Recovery, RefusedReply, Topic, Topics, TopicsConversation, TopicsView } from '../types'
+import type { Recovery, RefusedReply, Topic, TopicReply, Topics, TopicsConversation, TopicsView } from '../types'
 
 type $ = EngineInterface
 
@@ -155,9 +155,25 @@ async function enter($: $, id: string, how: 'new' | 'resumed' | 'continued') {
     return
   }
   const saved = how === 'resumed' ? await load($, id).catch(() => null) : null
-  await update($, registerState, () => saved ?? [])
+  const { topics, unread } = takeUnread(saved ?? [])
+  await update($, registerState, () => topics)
   await update($, viewState, () => VIEW)
   await update($, conversationState, () => ({ id, isTold: how === 'resumed', retell: how === 'resumed' ? ('resumed' as const) : null, head: null }))
+  if (unread.length === 0) return
+  // The prompts that waited for a turn to end went with the session that held them.
+  await saveNow($)
+  const at = await $.clock.now()
+  for (const u of unread) await tellRefused($, replyPrompt(u.topic, u.text), { at, ...u, reason: 'the session closed before the agent read it' })
+}
+
+// A reload loses who waited for the replies still to enter: they count as
+// read, so that the agent's next change of the topic takes them away.
+async function adoptReplies($: $) {
+  const { unread } = takeUnread(await read($, registerState))
+  if (unread.length === 0) return
+  const now = await $.clock.now()
+  await update($, registerState, topics => topics.map(t => (t.replies ? { ...t, replies: t.replies.map(r => ({ ...r, readAt: r.readAt ?? now })) } : t)))
+  await saveNow($)
 }
 
 // At the session's start, and again at a hot reload, which keeps the state:
@@ -168,6 +184,7 @@ async function start($: $) {
   try {
     const id = await $.session.id()
     if ((await read($, conversationState)).id !== id) await enter($, id, (await hasRows($)) ? 'resumed' : 'new')
+    else await adoptReplies($)
   } catch {}
   void purge($).catch(() => undefined)
   await $.command.register({ name: 'topics', description: "Prints this conversation's register of topics" })
@@ -208,13 +225,39 @@ async function onTool($: $, input: unknown, agentId: string | undefined) {
 
 // ---- Replying ----
 
-// The person's words, sent as their own, naming the topic: the agent updates it with the tool.
-async function submitReply($: $, label: string, text: string) {
+// Kept on its topic from the moment it is sent; null when the topic is not open.
+async function keepReply($: $, label: string, text: string): Promise<TopicReply | null> {
+  const now = await $.clock.now()
+  let kept: TopicReply | null = null
+  await update($, registerState, topics => {
+    const r = addReply(topics, label, text, now)
+    kept = r?.reply ?? null
+    return r?.topics ?? topics
+  })
+  if (kept) await saveNow($)
+  return kept
+}
+
+// The prompt entered, so the agent reads the reply, or was refused. In another
+// conversation since, its topics are not these ones.
+async function settleKept($: $, id: string | null, label: string, { at }: TopicReply, isRefused: boolean) {
+  if ((await read($, conversationState)).id !== id) return
+  const readAt = isRefused ? null : await $.clock.now()
+  await update($, registerState, topics => settleReply(topics, label, at, readAt))
+  await saveNow($)
+}
+
+// The person's words, sent as their own, naming the topic: the agent updates it
+// with the tool. The prompt waits for the running turn to end, and the call
+// answers when it enters, as the first of a turn.
+async function submitReply($: $, label: string, text: string, kept: TopicReply | null) {
+  const { id } = await read($, conversationState)
   const prompt = replyPrompt(label, text)
   const reason = await $.prompt.submit({ text: prompt, asUser: true, consent: 'Replied to a topic' }).then(
     r => r.drop,
     error => String(error),
   )
+  if (kept) await settleKept($, id, label, kept, reason !== undefined)
   // This mod's own prompt.submit hook may not hear its own prompt: settled here too.
   if (reason === undefined) await settleRefused($, prompt)
   else await tellRefused($, prompt, { at: await $.clock.now(), topic: label, text: text.trim(), reason })
@@ -239,8 +282,9 @@ async function settleRefused($: $, prompt: string) {
 // then. It goes from a timer, since the engine refuses a prompt sent under a
 // hook that turn waits on, which the caller's may be.
 async function replyFor($: $, topic: string, text: string) {
-  if (!text.trim() || !(await read($, registerState)).some(t => t.label === topic && isOpen(t))) return false
-  $.clock.after(0, () => void submitReply($, topic, text))
+  const kept = text.trim() ? await keepReply($, topic, text) : null
+  if (!kept) return false
+  $.clock.after(0, () => void submitReply($, topic, text, kept))
   return true
 }
 
@@ -269,7 +313,7 @@ async function closeReply($: $) {
 
 async function sendReply($: $, label: string, text: string) {
   await closeReply($)
-  if (text.trim()) await submitReply($, label, text)
+  if (text.trim()) await submitReply($, label, text, await keepReply($, label, text))
 }
 
 export const register: Register = on => {

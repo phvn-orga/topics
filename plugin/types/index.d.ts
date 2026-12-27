@@ -18,7 +18,16 @@ export type TopicWait =
   | { kind: 'approval'; request: number }
   | { kind: 'other' }
 
-/** A piece of work of the conversation, as the main thread last sent it. */
+/** A reply of the person to a topic, still to be taken into account. */
+export type TopicReply = {
+  text: string
+  /** When it was sent (ms), no two alike on one topic. */
+  at: number
+  /** When it reached the agent (ms); null while it waits for the running turn to end. */
+  readAt: number | null
+}
+
+/** A piece of work of the conversation, as the main thread last sent it, with the replies it has yet to take into account. */
 export type Topic = {
   /** Stable from one call to the next: a topic is found by it. */
   label: string
@@ -35,7 +44,12 @@ export type Topic = {
   waitingOn?: string
   /** Absent when the agent gave none, or one that does not read. */
   wait?: TopicWait
-  /** When the main thread last changed it (ms). */
+  /**
+   * The person's replies, oldest first; absent without any. A change of the
+   * topic by the main thread takes away those it has read and leaves the others.
+   */
+  replies?: TopicReply[]
+  /** When the main thread last changed it (ms): a reply does not move it. */
   updatedAt: number
 }
 
@@ -63,8 +77,9 @@ export type TopicsConversation = {
 
 /**
  * The last reply to a topic whose prompt was refused (a mod, a settings hook,
- * a Stop) or failed to send, with the person's text. Null once a later reply
- * to that topic goes, or in another conversation.
+ * a Stop) or failed to send, or that the session closed on before the agent
+ * read it, with the person's text. Null once a later reply to that topic goes,
+ * or in another conversation.
  */
 export type RefusedReply = {
   /** When it was refused (ms). */
@@ -83,7 +98,8 @@ export type Topics = {
    * prompt of theirs naming the topic, which starts a turn once the session is
    * idle. False, and nothing sent, when no open topic has that label or the
    * text is blank. The answer does not wait for the prompt to enter: one
-   * refused after it shows in the state's `refusedReply`.
+   * refused after it shows in the state's `refusedReply`. The reply is in the
+   * topic's `replies` once this answers true.
    *
    * @example
    * await $.topics.reply({ topic: topic.label, text: 'take option B' })

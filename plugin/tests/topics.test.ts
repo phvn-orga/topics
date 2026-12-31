@@ -134,10 +134,22 @@ test('the steps that wait for the person show first, with their question; the li
     ['✔', 'the plan is written', undefined],
   ])
   expect(foldedSummary(t)).toBe('for you: Choose the cache (+1) · next: build it · 1 done')
-  // Active, the topic goes on: its own step stays on the closed line.
-  expect(topicLineText([t])?.rest).toBe(' · active: build it')
-  expect(topicLineText([{ ...t, state: 'awaiting' }])?.rest).toBe(' · awaiting you: Choose the cache')
   expect(registerText([t])).toContain('◇ Choose the cache\n    Redis or in memory?')
+})
+
+test('a topic that asks something reads as awaiting the person in any open state, and still says what it waits on', () => {
+  const asking = (over: Partial<Topic>) => topic('design', { asks: [ASK], ...over })
+  const lines = (t: Topic) => [stateWord(t), topicLineText([t])?.rest, topicLineText([t])?.mark, registerText([t]).split('\n')[0]]
+  for (const state of ['active', 'awaiting'] as const) {
+    expect(lines(asking({ state }))).toEqual(['awaiting you', ' · awaiting you: Choose the cache', '◇', 'design · awaiting you · opus high'])
+  }
+  expect(lines(asking({ state: 'waiting', waitingOn: 'CI' }))).toEqual(['awaiting you · waiting on CI', ' · awaiting you: Choose the cache · waiting on CI', '◇', 'design · awaiting you · waiting on CI · opus high'])
+  // The agent said that it waits, not on what.
+  expect(stateWord(asking({ state: 'waiting' }))).toBe('awaiting you · waiting')
+  // Without a question the state is the agent's own.
+  expect([stateWord(topic('design')), stateWord(topic('design', { state: 'awaiting' })), stateWord(topic('design', { state: 'waiting', waitingOn: 'CI' }))]).toEqual(['active', 'awaiting you', 'waiting on CI'])
+  // Replied to, the wait outside goes on.
+  expect(stateWord(asking({ state: 'waiting', waitingOn: 'CI', replies: [{ text: 'Redis', at: NOW, readAt: null }] }))).toBe('answered · waiting on CI')
 })
 
 test('a topic reads as a task list: the step under way, what remains, then its history ticked', () => {
@@ -460,15 +472,16 @@ test('a reply goes out as the person\'s prompt naming the topic, and the input c
   await b.unmount()
 })
 
-test('an ask and its question are drawn in the open list', async ($, on) => {
+test('an ask and its question are drawn in the open list, on a topic that waits on something else', async ($, on) => {
   engine(on)
   await start($)
-  await track($, [sent('design', { state: 'awaiting', asks: [ASK] })])
+  await track($, [sent('design', { state: 'waiting', waitingOn: 'CI', asks: [ASK] })])
   const b = await $.ui.mount(ROW)
   await b.press({ key: 'topics-open' } as any)
   const text = JSON.stringify(await b.drawn())
   expect(text).toContain('Choose the cache')
   expect(text).toContain('Redis or in memory?')
+  expect(text).toContain('awaiting you · waiting on CI')
   await b.unmount()
 })
 

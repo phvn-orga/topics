@@ -44,7 +44,7 @@ For other mods. The `register` and `refusedReply` keys and their shapes are stab
 | Key | Content |
 | --- | --- |
 | `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `replies?`, `answers?`, `updatedAt` |
-| `refusedReply` | The last reply that was refused, failed to send or was lost with a closed session, as `{ at, topic, text, answers?, reason }`; null once a later reply to that topic goes, or in another conversation |
+| `refusedReply` | The last reply that was refused, failed to send or was lost with a closed session, as `{ at, topic, text, answers?, reason }`; null once a later reply to that topic goes (for answers, once their questions are answered), or in another conversation |
 | `view` | Whether the list is open, which topics are folded, the topic or the question a reply is typed for |
 | `conversation` | Whether the agent was told, a pending re-tell, the head of the history used to detect compaction |
 

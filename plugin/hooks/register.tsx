@@ -14,8 +14,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { INSTRUCTION, KEEP_MS, TOOL, addReply, applyTopics, entered, isReplyTo, promptFor, recoveryText, registerText, reminder, saidBack, saidFrom, settleReply, takeUnread, topicFromSaved } from './rules'
-import { REPLY_INPUT, drawLine, drawList, isFolded } from './row'
+import { INSTRUCTION, KEEP_MS, TOOL, addReply, applyTopics, entered, promptFor, recoveryText, registerText, reminder, saidBack, saidFrom, settleReply, stillRefused, takeUnread, topicFromSaved } from './rules'
+import { drawLine, drawList, inputKey, isFolded } from './row'
 import type { Recovery, RefusedReply, Topic, TopicAsk, TopicSaid, Topics, TopicsConversation, TopicsView } from '../types'
 
 type $ = EngineInterface
@@ -286,10 +286,10 @@ async function tellRefused($: $, prompt: string, refused: RefusedReply) {
   $.ui.log(`topics: the reply to "${refused.topic}" was not sent (${refused.reason}): ${refused.text}`)
 }
 
-// A prompt went: a reply to the topic of the refused one settles it.
+// A prompt went: a reply to the topic of the refused one, or answers to its questions, settle it.
 async function settleRefused($: $, prompt: string) {
   const refused = await read($, refusedState)
-  if (refused !== null && isReplyTo(refused.topic, prompt)) await update($, refusedState, () => null)
+  if (refused !== null && stillRefused(refused, prompt) !== refused) await update($, refusedState, r => r && stillRefused(r, prompt))
 }
 
 // The prompt waits for the running turn to end: the caller is not held until
@@ -315,11 +315,16 @@ async function fold($: $, label: string) {
   await update($, viewState, v => ({ ...v, folded: { ...v.folded, [label]: !isFolded(t, v.folded) } }))
 }
 
+// What the open input holds, for the redraws that move it to another place of
+// the list; no state, since typing draws nothing.
+let typed = ''
+
 // The input opens under the topic, or under the question, and takes the band's keys: the ring may
 // stand on the reply button the person pressed, where autoFocus alone leaves it.
 async function openReply($: $, label: string, ask: TopicAsk | null, requestId: string) {
+  typed = ''
   await update($, viewState, v => ({ ...v, replyTo: { label, ask } }))
-  await $.ui.focus({ requestId, key: REPLY_INPUT }).catch(() => undefined)
+  await $.ui.focus({ requestId, key: inputKey(ask) }).catch(() => undefined)
 }
 
 async function closeReply($: $) {
@@ -396,10 +401,11 @@ export const register: Register = on => {
     const cols = e.props.bodyColumns
     const v = await read($, viewState)
     if (!v.isOpen) return drawLine(els, topics, cols, () => void toggle($)) ?? next(e)
-    return drawList(els, topics, v, cols, {
+    return drawList(els, topics, v, typed, cols, {
       close: () => void toggle($),
       fold: label => void fold($, label),
       reply: (label, ask) => void openReply($, label, ask, e.requestId),
+      type: text => void (typed = text),
       send: (label, ask, text) => void sendReply($, label, ask, text),
     })
   })

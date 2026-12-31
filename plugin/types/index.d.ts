@@ -95,7 +95,8 @@ export type TopicsConversation = {
  * The last reply to a topic whose prompt was refused (a mod, a settings hook,
  * a Stop) or failed to send, or that the session closed on before the agent
  * read it, with the person's text. Null once a later reply to that topic goes,
- * or in another conversation.
+ * or in another conversation. Refused answers go once their questions are
+ * answered, the others staying.
  */
 export type RefusedReply = {
   /** When it was refused (ms). */

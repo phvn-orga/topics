@@ -2,7 +2,7 @@
 // tool the main thread keeps the register with, what a call of it changes,
 // and the texts the agent and the person read.
 
-import type { Effort, KeptAnswer, ModelName, Recovery, Topic, TopicAnswer, TopicAsk, TopicReply, TopicSaid, TopicState, TopicWait } from '../types'
+import type { Effort, KeptAnswer, ModelName, Recovery, RefusedReply, Topic, TopicAnswer, TopicAsk, TopicReply, TopicSaid, TopicState, TopicWait } from '../types'
 
 export const MODELS: readonly ModelName[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -266,7 +266,7 @@ export const settleReply = (topics: Topic[], label: string, at: number, readAt: 
   })
 }
 
-/** The register without what the agent has not read, and that by topic: the texts of its replies joined, its answers together. */
+/** The register without what the agent has not read, and that by topic: its answers together, or, with replies among them, all as one text. */
 export const takeUnread = (topics: readonly Topic[]): { topics: Topic[]; unread: { topic: string; said: TopicSaid }[] } => ({
   topics: topics.map(t => {
     if (unreadOf(t.replies).length + unreadOf(t.answers).length === 0) return t
@@ -274,10 +274,9 @@ export const takeUnread = (topics: readonly Topic[]): { topics: Topic[]; unread:
   }),
   unread: topics.flatMap(t => {
     const [replies, answers] = [unreadOf(t.replies), unreadOf(t.answers).map(({ step, question, text }) => ({ step, question, text }))]
-    return [
-      ...(replies.length > 0 ? [{ topic: t.label, said: { text: replies.map(r => r.text).join('\n\n') } }] : []),
-      ...(answers.length > 0 ? [{ topic: t.label, said: { answers } }] : []),
-    ]
+    if (replies.length === 0) return answers.length > 0 ? [{ topic: t.label, said: { answers } }] : []
+    // One refusal is kept at a time: a reply and answers go back as one text.
+    return [{ topic: t.label, said: { text: [...replies.map(r => r.text), ...(answers.length > 0 ? [answersText(answers)] : [])].join('\n\n') } }]
   }),
 })
 
@@ -341,7 +340,7 @@ export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'res
 /** The prompt a reply to a topic goes out as: the agent knows which topic it answers, and updates it itself. */
 export const replyPrompt = (label: string, text: string) => `${replyHead(label)}\n\n${text.trim()}`
 
-const answersText = (answers: readonly TopicAnswer[]) => answers.map(a => `Answer to "${a.step}" (${a.question})\n${a.text.trim()}`).join('\n\n')
+const answersText = (answers: readonly TopicAnswer[]) => answers.map(a => `${ANSWER_HEAD}${a.step}" (${a.question})\n${a.text.trim()}`).join('\n\n')
 
 /** The prompt answers to some questions go out as: the agent knows which, and which still wait. */
 export const answersPrompt = (label: string, answers: readonly TopicAnswer[], waiting: readonly string[]) =>
@@ -356,8 +355,21 @@ export const saidBack = (said: TopicSaid): { text: string; answers?: TopicAnswer
 
 const replyHead = (label: string) => `Reply about the topic "${label}":`
 
-/** Whether a prompt that went is a reply to this topic, sent by the mod or by the person from the prompt box, a draft around it. */
-export const isReplyTo = (label: string, prompt: string) => prompt.includes(replyHead(label))
+/**
+ * What stays refused once a prompt went, sent by the mod or by the person from
+ * the prompt box, a draft around it. A reply to the whole topic settles any
+ * refusal about it; answers settle those to the same questions alone.
+ */
+export const stillRefused = (refused: RefusedReply, prompt: string): RefusedReply | null => {
+  const head = replyHead(refused.topic)
+  if (!prompt.includes(head)) return refused
+  if (!prompt.includes(`${head}\n\n${ANSWER_HEAD}`)) return null
+  const answers = (refused.answers ?? []).filter(a => !prompt.includes(`${ANSWER_HEAD}${a.step}" (`))
+  if (!refused.answers || answers.length === refused.answers.length) return refused
+  return answers.length > 0 ? { ...refused, ...saidBack({ answers }) } : null
+}
+
+const ANSWER_HEAD = 'Answer to "'
 
 /** The register as text, for `/topics`. */
 export const registerText = (topics: readonly Topic[]): string => {

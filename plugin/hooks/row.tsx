@@ -19,8 +19,8 @@ const PILL = '#3e4451'
 // The accent of Claude Code's own dot before a heading.
 const BULLET = '#e5935a'
 
-/** The key of the reply input: one at a time, under the topic or the question it answers. */
-export const REPLY_INPUT = 'topic-reply-input'
+/** The key of the reply input, one at a time under the topic or the question it answers: each its own, so that no text passes from one to another. */
+export const inputKey = (ask: TopicAsk | null) => (ask ? `topic-reply-input-${ask.step}` : 'topic-reply-input')
 
 // A topic's state as a mark and a color: open ones in the accent, a wait in yellow, done set back.
 const STATE_MARK: Record<Topic['state'], { mark: string; color: string }> = {
@@ -112,6 +112,7 @@ export type ListActs = {
   fold: (label: string) => void
   /** `ask` null: about the whole topic. */
   reply: (label: string, ask: TopicAsk | null) => void
+  type: (text: string) => void
   send: (label: string, ask: TopicAsk | null, text: string) => void
 }
 
@@ -147,7 +148,7 @@ const drawStep = ({ Box, Text }: Elements, step: Step, key: string, button: unkn
   </Box>
 )
 
-const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, act: ListActs) => {
+const drawTopic = (els: Elements, t: Topic, view: TopicsView, draft: string, isFirst: boolean, act: ListActs) => {
   const { Box, Text, Button, Input } = els
   const s = markOf(t)
   const isDone = !isOpen(t)
@@ -158,10 +159,12 @@ const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, 
   const typedAsk = isFoldedNow ? undefined : t.asks?.find(a => a.step === typed?.ask?.step)
   const input = typed && (
     <Input
-      key={REPLY_INPUT}
+      key={inputKey(typed.ask)}
       autoFocus
+      value={draft}
       placeholder={`Your ${typed.ask ? 'answer' : 'reply'} (Esc or empty to cancel)`}
       submitLabel="send"
+      onInput={act.type}
       onSubmit={(v: string) => act.send(t.label, typed.ask, v)}
     />
   )
@@ -206,9 +209,9 @@ const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, 
 /**
  * The whole register in a frame under its heading, open topics first, then
  * done ones; its ✕ closes it. No window of its own: past the band's room the
- * engine scrolls it.
+ * engine scrolls it. `draft` is what the open input holds.
  */
-export const drawList = (els: Elements, topics: readonly Topic[], view: TopicsView, cols: number, act: ListActs) => {
+export const drawList = (els: Elements, topics: readonly Topic[], view: TopicsView, draft: string, cols: number, act: ListActs) => {
   const { Box, Text, Button } = els
   return (
     <Box flexDirection="column" width={cols} borderStyle="round" borderColor={FRAME} paddingX={1}>
@@ -224,7 +227,7 @@ export const drawList = (els: Elements, topics: readonly Topic[], view: TopicsVi
         </Button>
       </Box>
       <Box flexDirection="column" marginTop={1}>
-        {topicsOrder(topics).map((t, i) => drawTopic(els, t, view, i === 0, act))}
+        {topicsOrder(topics).map((t, i) => drawTopic(els, t, view, draft, i === 0, act))}
       </Box>
     </Box>
   )

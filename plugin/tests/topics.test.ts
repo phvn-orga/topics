@@ -933,6 +933,67 @@ test('answers the session closed on come back as not sent after a resume, those 
   expect(logged).toHaveLength(1)
 })
 
+test('a reply and answers the session closed on come back together, whole', async ($, on) => {
+  const { at, logged } = resumed(on, [reply('and go on', { at: NOW + 1 })], { asks: QUESTIONS, answers: [kept(LABELS, 'Pay in 3 parts')] })
+  await start($)
+  expect(at.refusedReply).not.toHaveProperty('answers')
+  expect(at.refusedReply?.text).toContain('and go on')
+  expect(at.refusedReply?.text).toContain('Pay in 3 parts')
+  expect(logged).toHaveLength(1)
+})
+
+test('refused answers stand until the same questions are answered, or the whole topic replied to', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const refuse = async () => {
+    at.refuse = () => ({ drop: 'a Stop stands' })
+    await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }, { ...FEES, text: 'Hide it' }])
+    at.refuse = null
+  }
+  await refuse()
+  await answerThroughNoun($, clock, [{ ...BUTTON, text: 'Pay now' }])
+  expect(at.refusedReply?.answers).toHaveLength(2)
+  await answerThroughNoun($, clock, [{ ...FEES, text: 'Hide it' }])
+  expect(at.refusedReply?.answers).toEqual([{ ...LABELS, text: 'Pay in 3 parts' }])
+  expect(at.refusedReply?.text).not.toContain('Hide it')
+  await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }])
+  expect(at.refusedReply).toBeNull()
+  await refuse()
+  await replyThroughNoun($, clock, 'wording', 'you choose')
+  expect(at.refusedReply).toBeNull()
+})
+
+test('a refused reply to the whole topic stands when one question is answered', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await replyThroughNoun($, clock, 'wording', 'you choose')
+  at.refuse = null
+  await answerThroughNoun($, clock, [{ ...FEES, text: 'Hide it' }])
+  expect(at.refusedReply?.text).toBe('you choose')
+})
+
+test('what is typed in the band is drawn again with its field, and does not pass to another question', async ($, on) => {
+  engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-answer-wording-1' } as any)
+  const field = async () => (await b.find({ type: 'Input' } as any)) as any
+  await b.input({ key: (await field()).key, text: 'Hide', kind: 'change' } as any)
+  // The question before it goes: the field is drawn elsewhere.
+  await track($, [sent('wording', { state: 'awaiting', asks: [FEES, BUTTON] })])
+  expect(JSON.stringify(await b.drawn())).toContain('"Hide"')
+  const before = (await field()).key
+  await b.press({ key: 'topic-answer-wording-1' } as any)
+  expect((await field()).key).not.toBe(before)
+  expect(JSON.stringify(await b.drawn())).not.toContain('"Hide"')
+  await b.unmount()
+})
+
 test('the band answers one question, and leaves the others to answer', async ($, on) => {
   const { at, submitted } = engine(on)
   await start($)
@@ -940,7 +1001,7 @@ test('the band answers one question, and leaves the others to answer', async ($,
   const b = await $.ui.mount(ROW)
   await b.press({ key: 'topics-open' } as any)
   await b.press({ key: 'topic-answer-wording-1' } as any)
-  await b.input({ key: 'topic-reply-input', text: 'Hide it' } as any)
+  await b.input({ key: 'topic-reply-input-Settle the fees line', text: 'Hide it' } as any)
   expect(submitted).toEqual([{ text: answersPrompt('wording', [{ ...FEES, text: 'Hide it' }], ['Choose the label', 'Name the button']), asUser: true }])
   expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
   const text = JSON.stringify(await b.drawn())
@@ -960,7 +1021,7 @@ test('a question the agent takes away while the person answers it keeps the fiel
   await b.press({ key: 'topics-open' } as any)
   await b.press({ key: 'topic-answer-wording-0' } as any)
   await track($, [sent('wording', { state: 'awaiting', asks: [FEES] })])
-  await b.input({ key: 'topic-reply-input', text: 'Pay in 3 parts' } as any)
+  await b.input({ key: 'topic-reply-input-Choose the label', text: 'Pay in 3 parts' } as any)
   expect(submitted).toEqual([{ text: answersPrompt('wording', [{ ...LABELS, text: 'Pay in 3 parts' }], ['Settle the fees line']), asUser: true }])
   await b.unmount()
 })

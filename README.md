@@ -27,7 +27,7 @@ Each open topic has a reply button that opens an input (Esc or an empty reply ca
 
 ### Answering one question
 
-Each question a topic asks has its own answer button. The prompt names the question answered and those that still wait, so the agent knows which is which. The others stay open: the topic reads `awaiting you, 1 of 3 answered`, and `answered` once you have answered them all or replied to the whole topic. An answer is kept and given back as a reply is.
+Each question a topic asks has its own answer button. The prompt names the question answered and those that still wait, so the agent knows which is which. The others stay open: the topic reads `awaiting you, 1 of 3 answered`, and `answered` once you have answered them all or replied to the whole topic. An answer is kept and given back as a reply is. A question is known by its step, which the agent keeps as it is while the question waits.
 
 ## Command
 

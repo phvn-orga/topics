@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
-import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, addReply, answersPrompt, applyTopics, entered, registerText, reminder, replyPrompt, settleReply, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOOL as TRACK, TOPIC_KEEP, addReply, answersPrompt, applyTopics, entered, registerText, reminder, replyPrompt, settleReply, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
 import { foldedSummary, topicLineText, topicSteps } from '../hooks/row'
 import type { KeptAnswer, RefusedReply, Topic, TopicReply } from '../types'
 
@@ -963,4 +963,17 @@ test('a question the agent takes away while the person answers it keeps the fiel
   await b.input({ key: 'topic-reply-input', text: 'Pay in 3 parts' } as any)
   expect(submitted).toEqual([{ text: answersPrompt('wording', [{ ...LABELS, text: 'Pay in 3 parts' }], ['Settle the fees line']), asUser: true }])
   await b.unmount()
+})
+
+test('two questions of a topic with the same step are refused: the step tells them apart', () => {
+  const ask = (step: string, question: string) => ({ step, question })
+  const r = applyTopics([], { topics: [sent('wording', { state: 'awaiting', asks: [ask('Choose', 'This?'), ask(' Choose ', 'That?')] })] }, NOW)
+  expect('error' in r && r.error).toContain('asks (two have the same step)')
+  expect(applied({ asks: [ask('Choose', 'This?'), ask('Name it', 'This?')] })?.asks).toHaveLength(2)
+})
+
+test('the agent is told to keep the step of a question, and to put the questions of its answer in the asks', () => {
+  const asks = TRACK.inputSchema.properties.topics.items.properties.asks.description
+  expect(asks).toContain('keep its step word for word')
+  expect(INSTRUCTION).toContain('A question your answer asks the user goes in the asks of its topic, even when nothing else changed this turn.')
 })

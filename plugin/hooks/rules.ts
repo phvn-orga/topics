@@ -71,7 +71,7 @@ export const TOOL = {
             asks: {
               type: 'array',
               items: { type: 'object', properties: { step: { type: 'string' }, question: { type: 'string' } }, required: ['step', 'question'] },
-              description: 'The steps that wait for the user; at least one when awaiting. None for an approval requested with the approvals tool.',
+              description: 'The steps that wait for the user; at least one when awaiting. None for an approval requested with the approvals tool. A question is known by its step, unlike any other of the topic: while it waits, keep its step word for word, even when you reword the question.',
             },
             model: { type: 'string', enum: [...MODELS] },
             effort: { type: 'string', enum: [...EFFORTS] },
@@ -89,7 +89,7 @@ export const TOOL = {
 }
 
 /** What the main thread is told once per conversation, and again after a compaction or at a resume. */
-export const INSTRUCTION = `You keep this conversation's register of topics with the ${TOOL.name} tool: at the end of every turn that opened, advanced, paused or closed a piece of work, update the topics it changed, with what remains and the level that remaining work calls for. A subagent does not call it.`
+export const INSTRUCTION = `You keep this conversation's register of topics with the ${TOOL.name} tool: at the end of every turn that opened, advanced, paused or closed a piece of work, update the topics it changed, with what remains and the level that remaining work calls for. A question your answer asks the user goes in the asks of its topic, even when nothing else changed this turn. A subagent does not call it.`
 
 /** The open topics by their exact labels, so that the next call updates them rather than adding near-duplicates. */
 export const reminder = (topics: readonly Topic[]): string => {
@@ -118,6 +118,9 @@ const askFrom = (v: unknown): TopicAsk | null => {
 
 const isAsks = (v: unknown) => v == null || (Array.isArray(v) && v.every(x => askFrom(x) !== null))
 const asksFrom = (v: unknown): TopicAsk[] => (Array.isArray(v) ? v : []).map(askFrom).filter((a): a is TopicAsk => a !== null).slice(0, NEXT_MAX)
+
+// An answer finds its question by the step.
+const hasTwins = (asks: readonly TopicAsk[]) => new Set(asks.map(a => a.step)).size < asks.length
 
 /** What a topic waits on, by kind; null for what does not read: the words of `waitingOn` are then all there is. */
 export const waitFrom = (v: unknown): TopicWait | null => {
@@ -198,6 +201,7 @@ export const applyTopics = (prev: readonly Topic[], input: unknown, now: number)
       !isSteps(t.done) && 'done (a list of steps)',
       !isSteps(t.next) && 'next (a list of steps)',
       !isAsks(t.asks) && 'asks (a list of { step, question })',
+      isAsks(t.asks) && hasTwins(asksFrom(t.asks)) && 'asks (two have the same step)',
       !model && `model (one of ${MODELS.join(', ')})`,
       !isEffort(t.effort) && `effort (one of ${EFFORTS.join(', ')})`,
     ].filter(Boolean)

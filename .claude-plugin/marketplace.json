@@ -5,7 +5,7 @@
     {
       "name": "topics",
       "source": "./plugin",
-      "description": "Keeps a register of the conversation's topics: what is under way, what is done, what remains, and lets the person reply to a topic."
+      "description": "Keeps a register of the conversation's topics: what is under way, what is done, what remains, and lets the person reply to a topic, or answer one of its questions."
     }
   ]
 }

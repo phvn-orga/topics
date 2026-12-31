@@ -1,9 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
-import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOPIC_KEEP, addReply, applyTopics, entered, registerText, reminder, replyPrompt, settleReply, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
+import { HISTORY_KEEP, INSTRUCTION, KEEP_MS, TOOL as TRACK, TOPIC_KEEP, addReply, answersPrompt, applyTopics, entered, registerText, reminder, replyPrompt, settleReply, stateWord, topicFromSaved, waitFrom } from '../hooks/rules'
 import { foldedSummary, topicLineText, topicSteps } from '../hooks/row'
-import type { RefusedReply, Topic, TopicReply } from '../types'
+import type { KeptAnswer, RefusedReply, Topic, TopicReply } from '../types'
 
 const NOW = 1_800_000_000_000
 const TOOL = 'mcp__topics__track_topics'
@@ -15,6 +15,7 @@ const topic = (label: string, over: Partial<Topic> = {}): Topic => ({
   next: ['build it'],
   model: 'opus',
   effort: 'high',
+  answers: [],
   updatedAt: NOW - 60_000,
   ...over,
 })
@@ -28,7 +29,7 @@ test('the tool replaces a topic by its label, adds a new one last and keeps the 
   if ('error' in r) throw new Error(r.error)
   expect(r.topics.map(t => t.label)).toEqual(['design', 'lookup', 'bug'])
   // The steps done add to the topic's history; what remains replaces the list.
-  expect(r.topics[0]).toEqual({ label: 'design', state: 'waiting', history: ['the plan is written', 'tests pass', 'PR opened'], next: ['merge the PR'], model: 'haiku', effort: 'low', waitingOn: 'CI', updatedAt: NOW })
+  expect(r.topics[0]).toEqual({ label: 'design', state: 'waiting', history: ['the plan is written', 'tests pass', 'PR opened'], next: ['merge the PR'], model: 'haiku', effort: 'low', waitingOn: 'CI', answers: [], updatedAt: NOW })
 })
 
 test('the tool refuses what does not read, saying what, and saves nothing', () => {
@@ -699,10 +700,10 @@ test('of two replies, an update takes away the one read and leaves the other', {
 })
 
 test('two replies sent at the same moment are told apart', () => {
-  const one = addReply([topic('design')], 'design', 'a', NOW)!
-  const two = addReply(one.topics, 'design', 'b', NOW)!
-  expect(settleReply(two.topics, 'design', one.reply.at, null)[0]?.replies).toEqual([reply('b', { at: NOW + 1 })])
-  expect(addReply([topic('design', { state: 'done' })], 'design', 'a', NOW)).toBeNull()
+  const one = addReply([topic('design')], 'design', { text: 'a' }, NOW)!
+  const two = addReply(one.topics, 'design', { text: 'b' }, NOW)!
+  expect(settleReply(two.topics, 'design', one.at, null)[0]?.replies).toEqual([reply('b', { at: NOW + 1 })])
+  expect(addReply([topic('design', { state: 'done' })], 'design', { text: 'a' }, NOW)).toBeNull()
 })
 
 test('a refused reply leaves its topic', { plugins: [caller] }, async ($, on) => {
@@ -719,8 +720,8 @@ test('a refused reply leaves its topic', { plugins: [caller] }, async ($, on) =>
   expect(at.refusedReply).toMatchObject({ topic: 'design', text: 'take option B' })
 })
 
-const resumed = (on: any, replies: TopicReply[]) => {
-  const e = engine(on, { store: { 'register:s1': { topics: [topic('design', { state: 'awaiting', asks: [ASK], replies })], at: NOW } } })
+const resumed = (on: any, replies: TopicReply[], over: Partial<Topic> = {}) => {
+  const e = engine(on, { store: { 'register:s1': { topics: [topic('design', { state: 'awaiting', asks: [ASK], replies, ...over })], at: NOW } } })
   e.at.count = 12
   return e
 }
@@ -793,4 +794,247 @@ test('the band shows a topic as answered once replied to from it', async ($, on)
   // Another reply can follow.
   expect(await b.find({ type: 'Button', key: 'topic-reply-design' } as any)).toBeDefined()
   await b.unmount()
+})
+
+// ---- One question at a time ----
+
+const LABELS = { step: 'Choose the label', question: 'Pay in 3 parts, or 3 payments?' }
+const FEES = { step: 'Settle the fees line', question: 'Keep it or hide it?' }
+const BUTTON = { step: 'Name the button', question: 'Confirm or Pay now?' }
+const QUESTIONS = [LABELS, FEES, BUTTON]
+const kept = (ask: typeof LABELS, text: string, over: Partial<KeptAnswer> = {}): KeptAnswer => ({ ...ask, text, at: NOW, readAt: null, ...over })
+const asking = (over: Partial<Topic> = {}) => topic('wording', { state: 'awaiting', asks: QUESTIONS, ...over })
+
+const answerThroughNoun = async ($: any, clock: any, answers: object[], topicLabel = 'wording') => {
+  const r = await $.command.run({ command: 'reply', args: JSON.stringify({ topic: topicLabel, answers }) } as any)
+  await clock.advance(1)
+  return r.text
+}
+
+test('the prompt of some answers names each question, and those that still wait', () => {
+  expect(answersPrompt('wording', [{ ...LABELS, text: ' Pay in 3 parts\n' }, { ...FEES, text: 'Hide it' }], ['Name the button'])).toBe(
+    [
+      'Reply about the topic "wording":',
+      '',
+      'Answer to "Choose the label" (Pay in 3 parts, or 3 payments?)',
+      'Pay in 3 parts',
+      '',
+      'Answer to "Settle the fees line" (Keep it or hide it?)',
+      'Hide it',
+      '',
+      'Not answered yet: "Name the button".',
+    ].join('\n'),
+  )
+  expect(answersPrompt('wording', [{ ...LABELS, text: 'Pay in 3 parts' }], [])).not.toContain('Not answered yet')
+})
+
+test('a topic with one of three questions answered still awaits the person, and says how many are', () => {
+  const t = asking({ state: 'waiting', waitingOn: 'CI', answers: [kept(LABELS, 'Pay in 3 parts')] })
+  expect(stateWord(t)).toBe('awaiting you, 1 of 3 answered · waiting on CI')
+  expect(topicLineText([t])).toMatchObject({ mark: '◇', rest: ' · awaiting you, 1 of 3 answered: Settle the fees line · waiting on CI' })
+  expect(foldedSummary(t)).toBe('for you: Settle the fees line (+1) · next: build it · 1 done')
+  expect(topicSteps(t).map(x => [x.text, x.answer]).slice(0, 3)).toEqual([['Choose the label', 'Pay in 3 parts'], ['Settle the fees line', undefined], ['Name the button', undefined]])
+  expect(registerText([t])).toContain('  ◇ Choose the label\n    Pay in 3 parts, or 3 payments?\n    ↩ Pay in 3 parts\n  ◇ Settle')
+})
+
+test('a topic reads answered once all its questions are, or after a reply to the whole of it', () => {
+  const all = asking({ answers: [kept(LABELS, 'Pay in 3 parts'), kept(FEES, 'Hide it'), kept(BUTTON, 'Pay\nnow', { at: NOW + 1 })] })
+  expect(stateWord(all)).toBe('answered')
+  expect(topicLineText([all])?.rest).toBe(' · answered: Pay now')
+  expect(foldedSummary(all)).toBe('Pay now · next: build it · 1 done')
+  expect(stateWord(asking({ answers: [kept(LABELS, 'Pay in 3 parts')], replies: [reply('you choose')] }))).toBe('answered')
+})
+
+test('answers through the noun go out as one prompt, and leave the other questions open', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, store, submitted } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  // What tells another mod that this one takes answers.
+  expect(at.register[0]?.answers).toEqual([])
+  const endTurn = runningTurn(at, clock)
+  const answers = [{ ...LABELS, text: ' Pay in 3 parts ' }, { ...FEES, text: 'Hide it' }]
+  expect(await answerThroughNoun($, clock, answers)).toBe('true')
+  expect(at.register[0]?.answers).toEqual([kept(LABELS, 'Pay in 3 parts'), kept(FEES, 'Hide it')])
+  expect(at.register[0]).not.toHaveProperty('replies')
+  expect(stateWord(at.register[0]!)).toBe('awaiting you, 2 of 3 answered')
+  await answerThroughNoun($, clock, [{ ...BUTTON, text: 'Pay now' }])
+  expect(stateWord(at.register[0]!)).toBe('answered')
+  await endTurn()
+  expect(submitted).toEqual([
+    { text: answersPrompt('wording', answers, ['Name the button']), asUser: true },
+    { text: answersPrompt('wording', [{ ...BUTTON, text: 'Pay now' }], []), asUser: true },
+  ])
+  expect(at.register[0]?.answers?.every(a => a.readAt !== null)).toBe(true)
+  expect((store['register:s1'] as any).topics[0].answers).toEqual(at.register[0]?.answers)
+})
+
+test('nothing goes without an answer, with a blank one, or for a topic that is not open', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, submitted } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS }), sent('old', { state: 'done' })])
+  expect(await answerThroughNoun($, clock, [])).toBe('false')
+  expect(await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }, { ...FEES, text: '  ' }])).toBe('false')
+  expect(await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }], 'old')).toBe('false')
+  expect(submitted).toEqual([])
+  expect(at.register[0]?.answers).toEqual([])
+})
+
+test('an answer stays on its question until the agent has read it and updated the topic', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const endTurn = runningTurn(at, clock)
+  await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }])
+  // Updated by an agent that has not read it, which words the question anew.
+  await track($, [sent('wording', { state: 'awaiting', asks: [{ ...LABELS, question: 'Which of the two labels?' }, FEES, BUTTON] })])
+  expect(stateWord(at.register[0]!)).toBe('awaiting you, 1 of 3 answered')
+  await endTurn()
+  expect(stateWord(at.register[0]!)).toBe('awaiting you, 1 of 3 answered')
+  // Read, then asked again: it is open again.
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  expect(at.register[0]?.answers).toEqual([])
+  expect(stateWord(at.register[0]!)).toBe('awaiting you')
+})
+
+test('an answer the agent has not read outlives its question, without counting for the others', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  runningTurn(at, clock)
+  await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }])
+  await track($, [sent('wording', { state: 'awaiting', asks: [FEES, BUTTON] })])
+  expect(at.register[0]?.answers).toHaveLength(1)
+  expect(stateWord(at.register[0]!)).toBe('awaiting you')
+  expect(topicSteps(at.register[0]!).map(x => `${x.mark} ${x.text}`)).toContain('↩ Pay in 3 parts')
+  await track($, [sent('wording')])
+  expect(stateWord(at.register[0]!)).toBe('answered')
+})
+
+test('refused answers leave their questions open, and come back each with its own', { plugins: [caller] }, async ($, on) => {
+  const { at, clock, logged } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }, { ...FEES, text: ' Hide it ' }])
+  expect(at.register[0]?.answers).toEqual([])
+  expect(at.refusedReply).toMatchObject({ topic: 'wording', reason: 'a Stop stands', answers: [{ ...LABELS, text: 'Pay in 3 parts' }, { ...FEES, text: 'Hide it' }] })
+  // As one text too, for who gives it back whole.
+  expect(at.refusedReply?.text).toContain('Pay in 3 parts')
+  expect(at.refusedReply?.text).toContain('Hide it')
+  expect(logged).toHaveLength(1)
+  expect(logged[0]).toContain('Hide it')
+})
+
+test('answers the session closed on come back as not sent after a resume, those read stay', async ($, on) => {
+  const { at, logged } = resumed(on, [], { asks: QUESTIONS, answers: [kept(LABELS, 'Pay in 3 parts', { readAt: NOW }), kept(FEES, 'Hide it', { at: NOW + 1 })] })
+  await start($)
+  expect(at.register[0]?.answers).toEqual([kept(LABELS, 'Pay in 3 parts', { readAt: NOW })])
+  expect(at.refusedReply).toMatchObject({ topic: 'design', answers: [{ ...FEES, text: 'Hide it' }], reason: 'the session closed before the agent read it' })
+  expect(logged).toHaveLength(1)
+})
+
+test('a reply and answers the session closed on come back together, whole', async ($, on) => {
+  const { at, logged } = resumed(on, [reply('and go on', { at: NOW + 1 })], { asks: QUESTIONS, answers: [kept(LABELS, 'Pay in 3 parts')] })
+  await start($)
+  expect(at.refusedReply).not.toHaveProperty('answers')
+  expect(at.refusedReply?.text).toContain('and go on')
+  expect(at.refusedReply?.text).toContain('Pay in 3 parts')
+  expect(logged).toHaveLength(1)
+})
+
+test('refused answers stand until the same questions are answered, or the whole topic replied to', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const refuse = async () => {
+    at.refuse = () => ({ drop: 'a Stop stands' })
+    await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }, { ...FEES, text: 'Hide it' }])
+    at.refuse = null
+  }
+  await refuse()
+  await answerThroughNoun($, clock, [{ ...BUTTON, text: 'Pay now' }])
+  expect(at.refusedReply?.answers).toHaveLength(2)
+  await answerThroughNoun($, clock, [{ ...FEES, text: 'Hide it' }])
+  expect(at.refusedReply?.answers).toEqual([{ ...LABELS, text: 'Pay in 3 parts' }])
+  expect(at.refusedReply?.text).not.toContain('Hide it')
+  await answerThroughNoun($, clock, [{ ...LABELS, text: 'Pay in 3 parts' }])
+  expect(at.refusedReply).toBeNull()
+  await refuse()
+  await replyThroughNoun($, clock, 'wording', 'you choose')
+  expect(at.refusedReply).toBeNull()
+})
+
+test('a refused reply to the whole topic stands when one question is answered', { plugins: [caller] }, async ($, on) => {
+  const { at, clock } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  at.refuse = () => ({ drop: 'a Stop stands' })
+  await replyThroughNoun($, clock, 'wording', 'you choose')
+  at.refuse = null
+  await answerThroughNoun($, clock, [{ ...FEES, text: 'Hide it' }])
+  expect(at.refusedReply?.text).toBe('you choose')
+})
+
+test('what is typed in the band is drawn again with its field, and does not pass to another question', async ($, on) => {
+  engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-answer-wording-1' } as any)
+  const field = async () => (await b.find({ type: 'Input' } as any)) as any
+  await b.input({ key: (await field()).key, text: 'Hide', kind: 'change' } as any)
+  // The question before it goes: the field is drawn elsewhere.
+  await track($, [sent('wording', { state: 'awaiting', asks: [FEES, BUTTON] })])
+  expect(JSON.stringify(await b.drawn())).toContain('"Hide"')
+  const before = (await field()).key
+  await b.press({ key: 'topic-answer-wording-1' } as any)
+  expect((await field()).key).not.toBe(before)
+  expect(JSON.stringify(await b.drawn())).not.toContain('"Hide"')
+  await b.unmount()
+})
+
+test('the band answers one question, and leaves the others to answer', async ($, on) => {
+  const { at, submitted } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-answer-wording-1' } as any)
+  await b.input({ key: 'topic-reply-input-Settle the fees line', text: 'Hide it' } as any)
+  expect(submitted).toEqual([{ text: answersPrompt('wording', [{ ...FEES, text: 'Hide it' }], ['Choose the label', 'Name the button']), asUser: true }])
+  expect(await b.find({ type: 'Input' } as any)).toBeUndefined()
+  const text = JSON.stringify(await b.drawn())
+  expect(text).toContain('awaiting you, 1 of 3 answered')
+  expect(text).toContain('Hide it')
+  expect(await b.find({ type: 'Button', key: 'topic-answer-wording-1' } as any)).toBeUndefined()
+  expect(await b.find({ type: 'Button', key: 'topic-answer-wording-2' } as any)).toBeDefined()
+  expect(at.register[0]?.state).toBe('awaiting')
+  await b.unmount()
+})
+
+test('a question the agent takes away while the person answers it keeps the field, and the answer names it', async ($, on) => {
+  const { submitted } = engine(on)
+  await start($)
+  await track($, [sent('wording', { state: 'awaiting', asks: QUESTIONS })])
+  const b = await $.ui.mount(ROW)
+  await b.press({ key: 'topics-open' } as any)
+  await b.press({ key: 'topic-answer-wording-0' } as any)
+  await track($, [sent('wording', { state: 'awaiting', asks: [FEES] })])
+  await b.input({ key: 'topic-reply-input-Choose the label', text: 'Pay in 3 parts' } as any)
+  expect(submitted).toEqual([{ text: answersPrompt('wording', [{ ...LABELS, text: 'Pay in 3 parts' }], ['Settle the fees line']), asUser: true }])
+  await b.unmount()
+})
+
+test('two questions of a topic with the same step are refused: the step tells them apart', () => {
+  const ask = (step: string, question: string) => ({ step, question })
+  const r = applyTopics([], { topics: [sent('wording', { state: 'awaiting', asks: [ask('Choose', 'This?'), ask(' Choose ', 'That?')] })] }, NOW)
+  expect('error' in r && r.error).toContain('asks (two have the same step)')
+  expect(applied({ asks: [ask('Choose', 'This?'), ask('Name it', 'This?')] })?.asks).toHaveLength(2)
+})
+
+test('the agent is told to keep the step of a question, and to put the questions of its answer in the asks', () => {
+  const asks = TRACK.inputSchema.properties.topics.items.properties.asks.description
+  expect(asks).toContain('keep its step word for word')
+  expect(INSTRUCTION).toContain('A question your answer asks the user goes in the asks of its topic, even when nothing else changed this turn.')
 })

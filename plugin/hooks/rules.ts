@@ -250,6 +250,9 @@ export const takeUnread = (topics: readonly Topic[]): { topics: Topic[]; unread:
 /** Whether the person replied and the agent has yet to take it into account. */
 export const isAnswered = (t: Topic) => isOpen(t) && (t.replies?.length ?? 0) > 0
 
+/** Whether the topic waits for the person: a question they have not answered is enough, whatever state the agent gave. */
+export const isAwaiting = (t: Topic) => isOpen(t) && !isAnswered(t) && (t.state === 'awaiting' || (t.asks?.length ?? 0) > 0)
+
 /** The topic last changed; null without any. */
 export const latestTopic = (topics: readonly Topic[]): Topic | null =>
   topics.reduce<Topic | null>((a, t) => (a === null || t.updatedAt >= a.updatedAt ? t : a), null)
@@ -260,13 +263,23 @@ export const topicsOrder = (topics: readonly Topic[]): Topic[] => {
   return [...latestFirst.filter(isOpen), ...latestFirst.filter(t => !isOpen(t))]
 }
 
-/** A state as a word: what the person reads. */
-export const stateWord = (t: Topic) => {
-  if (isAnswered(t)) return 'answered'
-  if (t.state === 'awaiting') return 'awaiting you'
+// What a `waiting` topic waits on outside, in words; null in another state.
+const outsideOf = (t: Topic) => {
+  if (t.state !== 'waiting') return null
   const on = t.waitingOn ?? (t.wait?.kind === 'approval' ? `approval ${t.wait.request}` : undefined)
-  return t.state === 'waiting' && on ? `waiting on ${on}` : t.state
+  return on ? `waiting on ${on}` : 'waiting'
 }
+
+/** A state in words, as the person reads it: what the topic is for them, then what it also waits on outside. */
+export const stateWords = (t: Topic): [string, ...string[]] => {
+  const outside = outsideOf(t)
+  const forPerson = isAnswered(t) ? 'answered' : isAwaiting(t) ? 'awaiting you' : null
+  if (forPerson === null) return [outside ?? t.state]
+  return outside === null ? [forPerson] : [forPerson, outside]
+}
+
+/** The same on one line. */
+export const stateWord = (t: Topic) => stateWords(t).join(' · ')
 
 /**
  * How the session entered another conversation, from what `session.load`

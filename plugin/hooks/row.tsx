@@ -5,7 +5,7 @@
 // heading. The row is drawn whole: when it is taller than the band's room,
 // the engine scrolls it in its own window.
 
-import { isAnswered, isOpen, latestTopic, stateWord, topicsOrder } from './rules'
+import { isAnswered, isAwaiting, isOpen, latestTopic, stateWord, stateWords, topicsOrder } from './rules'
 import type { Topic, TopicsView } from '../types'
 
 type Elements = { Box: any; Text: any; Button: any; Input: any }
@@ -30,7 +30,7 @@ const STATE_MARK: Record<Topic['state'], { mark: string; color: string }> = {
 }
 
 // One the person answered is the agent's to move.
-const markOf = (t: Topic) => STATE_MARK[isAnswered(t) ? 'active' : t.state]
+const markOf = (t: Topic) => STATE_MARK[isAnswered(t) ? 'active' : isAwaiting(t) ? 'awaiting' : t.state]
 
 const REPLY_LINE_MAX = 200
 /** The person's last reply on one line, cut: it can be of any length. */
@@ -46,8 +46,9 @@ export const topicLineText = (topics: readonly Topic[]): { mark: string; color: 
   const latest = latestTopic(topics)
   if (!latest) return null
   const s = markOf(latest)
-  const step = isAnswered(latest) ? replyLine(latest) : ((latest.state === 'awaiting' ? latest.asks?.[0]?.step : undefined) ?? latest.next[0])
-  const detail = step ? `${stateWord(latest)}: ${step}` : stateWord(latest)
+  const step = isAnswered(latest) ? replyLine(latest) : ((isAwaiting(latest) ? latest.asks?.[0]?.step : undefined) ?? latest.next[0])
+  const [state, ...outside] = stateWords(latest)
+  const detail = [step ? `${state}: ${step}` : state, ...outside].join(' · ')
   const others = topics.filter(t => t !== latest && isOpen(t)).length
   return { mark: s.mark, color: s.color, label: latest.label, rest: ` · ${detail}${others > 0 ? ` · +${others} open` : ''}` }
 }

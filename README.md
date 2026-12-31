@@ -14,7 +14,7 @@ claude plugin install topics@topics
 - Gives the main thread a `track_topics` tool. At the end of a turn that opened, advanced, paused or closed a piece of work, the agent updates the topics it changed: state, steps done, steps remaining, steps that wait for you with the question each asks, and the model and effort the remaining work calls for.
 - Tells the agent to keep the register once per conversation, and again after a compaction, a rewind or a resume, with the labels of the open topics so it reuses them.
 - Saves the register per conversation, so a resumed conversation finds it. Registers untouched for 30 days are purged.
-- A topic is `active`, `awaiting` (waits for you), `waiting` (waits on something outside, such as CI or a review) or `done`. An active topic can have steps that wait for you too. The register keeps at most 40 topics (the oldest done ones go first) and 60 steps per topic.
+- A topic is `active`, `awaiting` (waits for you), `waiting` (waits on something outside, such as CI or a review) or `done`. Active or waiting, a topic can ask you something too: it then reads `awaiting you`, and still says what it waits on outside. The register keeps at most 40 topics (the oldest done ones go first) and 60 steps per topic.
 - Subagents cannot call the tool.
 
 ## The band row

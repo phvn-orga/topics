@@ -200,7 +200,9 @@ const drawTopic = (els: Elements, t: Topic, view: TopicsView, draft: string, isF
               ↩ answer
             </Button>
           )
-          return drawStep(els, step, `topic-${t.label}-step-${i}`, button, ask !== null && ask === typedAsk && input)
+          // A question keeps its place, and the keyboard in its input, when another one goes.
+          const key = ask ? `ask-${ask.step}` : `step-${i}`
+          return drawStep(els, step, `topic-${t.label}-${key}`, button, ask !== null && ask === typedAsk && input)
         })}
     </Box>
   )

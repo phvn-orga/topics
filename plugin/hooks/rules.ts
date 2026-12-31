@@ -2,7 +2,7 @@
 // tool the main thread keeps the register with, what a call of it changes,
 // and the texts the agent and the person read.
 
-import type { Effort, ModelName, Recovery, Topic, TopicAsk, TopicReply, TopicState, TopicWait } from '../types'
+import type { Effort, KeptAnswer, ModelName, Recovery, Topic, TopicAnswer, TopicAsk, TopicReply, TopicSaid, TopicState, TopicWait } from '../types'
 
 export const MODELS: readonly ModelName[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -53,7 +53,7 @@ export const TOOL = {
     'Send only the topics this turn changed, each whole: a topic is found by its label, so copy an existing label exactly.',
     "For each: state (active: you work on it; awaiting: it waits for the user, ask the question in your answer and give it in asks. A step whose approval you requested with the approvals tool is not awaiting: the request already asks, so the topic is waiting, with wait { kind: 'approval', request }; waiting: it waits on something outside, such as CI, a review or a merge, named in waitingOn and typed in wait; done: nothing remains); done: the steps THIS turn finished, short and concrete, added to the topic's history (empty if none); next: every step that remains for you, the next one first, as a short task list (empty when done); asks: the steps that wait for the user, in any open state, each with its question, left out of next; and model and effort: the level the REMAINING work calls for, not the topic as a whole. A design left with a pull request to merge is haiku low.",
     'To take a topic out of the register altogether (one opened by mistake, or the user asks), send its label with remove: true; a finished topic is done, not removed.',
-    'The person sees the register and may reply to a topic: the reply arrives as a prompt naming it. Update that topic yourself from what the reply says.',
+    'The person sees the register and may reply to a topic, or answer some of its questions: the reply arrives as a prompt naming it, and what it answers. Update that topic yourself from what the reply says; a question not answered yet stays in its asks.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -144,6 +144,12 @@ const repliesFrom = (v: unknown): TopicReply[] =>
     return typeof text === 'string' && typeof at === 'number' ? [{ text, at, readAt: typeof readAt === 'number' ? readAt : null }] : []
   })
 
+const answersFrom = (v: unknown): KeptAnswer[] =>
+  (Array.isArray(v) ? v : []).flatMap(x => {
+    const [ask, reply] = [askFrom(x), repliesFrom([x])[0]]
+    return ask && reply ? [{ ...ask, ...reply }] : []
+  })
+
 /** A topic as it was saved, or null when it does not read as one. */
 export const topicFromSaved = (v: unknown): Topic | null => {
   if (!v || typeof v !== 'object') return null
@@ -159,14 +165,15 @@ export const topicFromSaved = (v: unknown): Topic | null => {
     model,
     effort: t.effort,
     ...optional(asksFrom(t.asks), typeof t.waitingOn === 'string' ? t.waitingOn : undefined, waitFrom(t.wait), repliesFrom(t.replies)),
+    answers: answersFrom(t.answers),
     updatedAt: t.updatedAt,
   }
 }
 
 /**
  * The register after a call of the tool: each topic sent replaces the one of
- * its label, or comes last when new; the others stay. The replies the agent
- * had read go, those it had not stay. Past TOPIC_KEEP the
+ * its label, or comes last when new; the others stay. The replies and answers
+ * the agent had read go, those it had not stay. Past TOPIC_KEEP the
  * oldest done topics go. What does not read is refused with the reason, so
  * the model can send it again.
  */
@@ -206,7 +213,8 @@ export const applyTopics = (prev: readonly Topic[], input: unknown, now: number)
       next: state === 'done' ? [] : steps(t.next).slice(0, NEXT_MAX),
       model,
       effort: t.effort,
-      ...optional(state === 'done' ? [] : asksFrom(t.asks), waitingOn, state === 'waiting' ? waitFrom(t.wait) : null, unreadOf(before)),
+      ...optional(state === 'done' ? [] : asksFrom(t.asks), waitingOn, state === 'waiting' ? waitFrom(t.wait) : null, unreadOf(before?.replies)),
+      answers: unreadOf(before?.answers),
       updatedAt: now,
     }
     const at = next.findIndex(x => x.label === topic.label)
@@ -220,35 +228,66 @@ export const applyTopics = (prev: readonly Topic[], input: unknown, now: number)
   return { topics: next }
 }
 
-const unreadOf = (t: Topic | undefined) => (t?.replies ?? []).filter(r => r.readAt === null)
+const unreadOf = <R extends TopicReply>(sent: readonly R[] | undefined): R[] => (sent ?? []).filter(r => r.readAt === null)
 
 const withReplies = ({ replies: _, ...t }: Topic, replies: TopicReply[]): Topic => ({ ...t, ...(replies.length > 0 ? { replies } : {}) })
 
-/** The register with a reply just sent to an open topic, and that reply; null when no open topic has the label. */
-export const addReply = (topics: readonly Topic[], label: string, text: string, now: number): { topics: Topic[]; reply: TopicReply } | null => {
-  const t = topics.find(x => x.label === label && isOpen(x))
-  if (!t) return null
-  const before = t.replies ?? []
-  // A reply is found again by its time.
-  const reply = { text: text.trim(), at: Math.max(now, (before.at(-1)?.at ?? 0) + 1), readAt: null }
-  return { topics: topics.map(x => (x === t ? withReplies(t, [...before, reply]) : x)), reply }
+const isAnswers = (said: TopicSaid): said is { answers: TopicAnswer[] } => Array.isArray((said as { answers?: unknown }).answers)
+
+/** What the person says, its texts trimmed; null when there is nothing to send, or a blank among the answers. */
+export const saidFrom = (said: TopicSaid): TopicSaid | null => {
+  if (!isAnswers(said)) return said.text.trim() ? { text: said.text.trim() } : null
+  const answers = said.answers.map(({ step, question, text }) => ({ step, question, text: text.trim() }))
+  return answers.length > 0 && answers.every(a => a.text) ? { answers } : null
 }
 
-/** The register once a reply reached the agent at `readAt`, or, null, was refused. */
-export const settleReply = (topics: Topic[], label: string, at: number, readAt: number | null): Topic[] =>
-  topics.map(t => {
-    if (t.label !== label || !t.replies?.some(r => r.at === at)) return t
-    return withReplies(t, readAt === null ? t.replies.filter(r => r.at !== at) : t.replies.map(r => (r.at === at ? { ...r, readAt } : r)))
-  })
+/** The register with a reply or answers just sent to an open topic, and the time they are found again by; null when no open topic has the label. */
+export const addReply = (topics: readonly Topic[], label: string, said: TopicSaid, now: number): { topics: Topic[]; at: number } | null => {
+  const t = topics.find(x => x.label === label && isOpen(x))
+  if (!t) return null
+  const [replies, answers] = [t.replies ?? [], t.answers ?? []]
+  const at = Math.max(now, ...[...replies, ...answers].map(r => r.at + 1))
+  const added = isAnswers(said)
+    ? { ...t, answers: [...answers, ...said.answers.map(a => ({ ...a, at, readAt: null }))] }
+    : withReplies(t, [...replies, { text: said.text, at, readAt: null }])
+  return { topics: topics.map(x => (x === t ? added : x)), at }
+}
 
-/** The register without the replies the agent has not read, and those by topic, the texts of one joined. */
-export const takeUnread = (topics: readonly Topic[]): { topics: Topic[]; unread: { topic: string; text: string }[] } => ({
-  topics: topics.map(t => (unreadOf(t).length > 0 ? withReplies(t, t.replies!.filter(r => r.readAt !== null)) : t)),
-  unread: topics.flatMap(t => (unreadOf(t).length > 0 ? [{ topic: t.label, text: unreadOf(t).map(r => r.text).join('\n\n') }] : [])),
+/** The register once what was sent at `at` reached the agent at `readAt`, or, null, was refused. */
+export const settleReply = (topics: Topic[], label: string, at: number, readAt: number | null): Topic[] => {
+  const settled = <R extends TopicReply>(sent: readonly R[]): R[] => (readAt === null ? sent.filter(r => r.at !== at) : sent.map(r => (r.at === at ? { ...r, readAt } : r)))
+  return topics.map(t => {
+    if (t.label !== label || ![...(t.replies ?? []), ...(t.answers ?? [])].some(r => r.at === at)) return t
+    return { ...withReplies(t, settled(t.replies ?? [])), answers: settled(t.answers ?? []) }
+  })
+}
+
+/** The register without what the agent has not read, and that by topic: the texts of its replies joined, its answers together. */
+export const takeUnread = (topics: readonly Topic[]): { topics: Topic[]; unread: { topic: string; said: TopicSaid }[] } => ({
+  topics: topics.map(t => {
+    if (unreadOf(t.replies).length + unreadOf(t.answers).length === 0) return t
+    return { ...withReplies(t, (t.replies ?? []).filter(r => r.readAt !== null)), answers: (t.answers ?? []).filter(a => a.readAt !== null) }
+  }),
+  unread: topics.flatMap(t => {
+    const [replies, answers] = [unreadOf(t.replies), unreadOf(t.answers).map(({ step, question, text }) => ({ step, question, text }))]
+    return [
+      ...(replies.length > 0 ? [{ topic: t.label, said: { text: replies.map(r => r.text).join('\n\n') } }] : []),
+      ...(answers.length > 0 ? [{ topic: t.label, said: { answers } }] : []),
+    ]
+  }),
 })
 
-/** Whether the person replied and the agent has yet to take it into account. */
-export const isAnswered = (t: Topic) => isOpen(t) && (t.replies?.length ?? 0) > 0
+/** The person's answer to a question, the last one; found by the question's step, since the agent may reword the rest. */
+export const answerTo = (t: Topic, ask: TopicAsk): KeptAnswer | undefined => t.answers?.findLast(a => a.step === ask.step)
+
+/** The questions still without an answer. */
+export const openAsks = (t: Topic): TopicAsk[] => (t.asks ?? []).filter(a => !answerTo(t, a))
+
+/** The answers whose question the agent took away before it read them. */
+export const strayAnswers = (t: Topic): KeptAnswer[] => (t.answers ?? []).filter(a => !t.asks?.some(x => x.step === a.step))
+
+/** Whether the person replied to the whole topic, or answered all it asks, and the agent has yet to take it into account. */
+export const isAnswered = (t: Topic) => isOpen(t) && ((t.replies?.length ?? 0) > 0 || ((t.answers?.length ?? 0) > 0 && openAsks(t).length === 0))
 
 /** Whether the topic waits for the person: a question they have not answered is enough, whatever state the agent gave. */
 export const isAwaiting = (t: Topic) => isOpen(t) && !isAnswered(t) && (t.state === 'awaiting' || (t.asks?.length ?? 0) > 0)
@@ -270,10 +309,16 @@ const outsideOf = (t: Topic) => {
   return on ? `waiting on ${on}` : 'waiting'
 }
 
+// Counted only once some of its questions are answered.
+const awaitingWord = (t: Topic) => {
+  const [all, open] = [t.asks?.length ?? 0, openAsks(t).length]
+  return open < all ? `awaiting you, ${all - open} of ${all} answered` : 'awaiting you'
+}
+
 /** A state in words, as the person reads it: what the topic is for them, then what it also waits on outside. */
 export const stateWords = (t: Topic): [string, ...string[]] => {
   const outside = outsideOf(t)
-  const forPerson = isAnswered(t) ? 'answered' : isAwaiting(t) ? 'awaiting you' : null
+  const forPerson = isAnswered(t) ? 'answered' : isAwaiting(t) ? awaitingWord(t) : null
   if (forPerson === null) return [outside ?? t.state]
   return outside === null ? [forPerson] : [forPerson, outside]
 }
@@ -292,6 +337,19 @@ export const entered = (e: { id?: string; messages?: readonly unknown[] }): 'res
 /** The prompt a reply to a topic goes out as: the agent knows which topic it answers, and updates it itself. */
 export const replyPrompt = (label: string, text: string) => `${replyHead(label)}\n\n${text.trim()}`
 
+const answersText = (answers: readonly TopicAnswer[]) => answers.map(a => `Answer to "${a.step}" (${a.question})\n${a.text.trim()}`).join('\n\n')
+
+/** The prompt answers to some questions go out as: the agent knows which, and which still wait. */
+export const answersPrompt = (label: string, answers: readonly TopicAnswer[], waiting: readonly string[]) =>
+  [replyHead(label), answersText(answers), ...(waiting.length > 0 ? [`Not answered yet: ${waiting.map(s => `"${s}"`).join(', ')}.`] : [])].join('\n\n')
+
+/** The prompt for what the person says about a topic; `t` is the topic with it, when it is still there. */
+export const promptFor = (label: string, said: TopicSaid, t?: Topic) =>
+  isAnswers(said) ? answersPrompt(label, said.answers, t ? openAsks(t).map(a => a.step) : []) : replyPrompt(label, said.text)
+
+/** What the person said, as a refusal gives it back: one text, and the answers apart. */
+export const saidBack = (said: TopicSaid): { text: string; answers?: TopicAnswer[] } => (isAnswers(said) ? { text: answersText(said.answers), answers: said.answers } : { text: said.text })
+
 const replyHead = (label: string) => `Reply about the topic "${label}":`
 
 /** Whether a prompt that went is a reply to this topic, sent by the mod or by the person from the prompt box, a draft around it. */
@@ -303,8 +361,11 @@ export const registerText = (topics: readonly Topic[]): string => {
   return topicsOrder(topics)
     .map(t => {
       const head = `${t.label} · ${stateWord(t)}${isOpen(t) ? ` · ${t.model} ${t.effort}` : ''}`
-      const asks = (t.asks ?? []).flatMap(a => [`  ◇ ${a.step}`, `    ${a.question}`])
-      const replies = isAnswered(t) ? t.replies!.map(r => `  ↩ ${r.text}`) : []
+      const asks = (t.asks ?? []).flatMap(a => {
+        const answer = answerTo(t, a)
+        return [`  ◇ ${a.step}`, `    ${a.question}`, ...(answer ? [`    ↩ ${answer.text}`] : [])]
+      })
+      const replies = isOpen(t) ? [...(t.replies ?? []), ...strayAnswers(t)].map(r => `  ↩ ${r.text}`) : []
       const lines = [...asks, ...replies, ...t.next.map((s, i) => `  ${i === 0 && t.state === 'active' ? '◼' : '◻'} ${s}`), ...t.history.slice(-3).map(s => `  ✔ ${s}`)]
       return [head, ...lines].join('\n')
     })

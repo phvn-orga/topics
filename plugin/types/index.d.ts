@@ -27,6 +27,15 @@ export type TopicReply = {
   readAt: number | null
 }
 
+/** What the person answers to one question of a topic: the question as they read it, and their text. */
+export type TopicAnswer = TopicAsk & { text: string }
+
+/** An answer still to be taken into account; those sent together share their `at`. */
+export type KeptAnswer = TopicAnswer & Pick<TopicReply, 'at' | 'readAt'>
+
+/** What the person says about a topic: a reply to the whole of it, or answers to some of its questions. */
+export type TopicSaid = { text: string } | { answers: TopicAnswer[] }
+
 /** A piece of work of the conversation, as the main thread last sent it, with the replies it has yet to take into account. */
 export type Topic = {
   /** Stable from one call to the next: a topic is found by it. */
@@ -49,15 +58,22 @@ export type Topic = {
    * topic by the main thread takes away those it has read and leaves the others.
    */
   replies?: TopicReply[]
+  /**
+   * The person's answers to some of its questions, oldest first, kept as the
+   * replies are. The question of `asks` with the same `step` is answered; one
+   * the agent took away before it read the answer has none. Empty without
+   * any; absent, the mod that wrote the topic takes whole replies only.
+   */
+  answers?: KeptAnswer[]
   /** When the main thread last changed it (ms): a reply does not move it. */
   updatedAt: number
 }
 
-/** The band row's own state: whether the list is open, which topics the person folded or unfolded, the topic a reply is being typed for. */
+/** The band row's own state: whether the list is open, which topics the person folded or unfolded, the topic a reply is being typed for and, for an answer, its question. */
 export type TopicsView = {
   isOpen: boolean
   folded: Record<string, boolean>
-  replyTo: string | null
+  replyTo: { label: string; ask: TopicAsk | null } | null
 }
 
 /** Why the instruction is told again. */
@@ -86,7 +102,10 @@ export type RefusedReply = {
   at: number
   /** The topic's label. */
   topic: string
+  /** The reply, or the answers as one text. */
   text: string
+  /** The answers, each with its question; absent for a reply to the whole topic. */
+  answers?: TopicAnswer[]
   /** Why, in the words of what refused it. */
   reason: string
 }
@@ -94,17 +113,19 @@ export type RefusedReply = {
 /** `$.topics`, for whoever shows the register elsewhere. */
 export type Topics = {
   /**
-   * Sends the person's reply to a topic, as the band's reply button does: a
-   * prompt of theirs naming the topic, which starts a turn once the session is
-   * idle. False, and nothing sent, when no open topic has that label or the
-   * text is blank. The answer does not wait for the prompt to enter: one
-   * refused after it shows in the state's `refusedReply`. The reply is in the
-   * topic's `replies` once this answers true.
+   * Sends the person's reply to a topic, as the band's buttons do: a prompt of
+   * theirs naming the topic, which starts a turn once the session is idle.
+   * With `answers`, it answers the questions named, in one prompt that also
+   * says which still wait. False, and nothing sent, when no open topic has
+   * that label or a text is blank. It does not wait for the prompt to enter:
+   * one refused after it shows in the state's `refusedReply`. The reply is in
+   * the topic's `replies`, or its `answers`, once this gives true.
    *
    * @example
    * await $.topics.reply({ topic: topic.label, text: 'take option B' })
+   * await $.topics.reply({ topic: topic.label, answers: [{ ...topic.asks[0], text: 'Redis' }] })
    */
-  reply: (request: { topic: string; text: string }) => Promise<boolean>
+  reply: (request: { topic: string } & TopicSaid) => Promise<boolean>
 }
 
 declare module 'claude-code' {

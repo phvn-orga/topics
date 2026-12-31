@@ -2,11 +2,12 @@
 // the list; open, the whole register in a frame, open topics first, each with
 // its steps as Claude Code draws a task list. A click on a topic's heading
 // folds it; an open topic has a reply button, which opens an input under its
-// heading. The row is drawn whole: when it is taller than the band's room,
-// the engine scrolls it in its own window.
+// heading, and each question it asks an answer button, which opens it there.
+// The row is drawn whole: when it is taller than the band's room, the engine
+// scrolls it in its own window.
 
-import { isAnswered, isAwaiting, isOpen, latestTopic, stateWord, stateWords, topicsOrder } from './rules'
-import type { Topic, TopicsView } from '../types'
+import { answerTo, isAnswered, isAwaiting, isOpen, latestTopic, openAsks, stateWord, stateWords, strayAnswers, topicsOrder } from './rules'
+import type { Topic, TopicAsk, TopicsView } from '../types'
 
 type Elements = { Box: any; Text: any; Button: any; Input: any }
 
@@ -18,7 +19,7 @@ const PILL = '#3e4451'
 // The accent of Claude Code's own dot before a heading.
 const BULLET = '#e5935a'
 
-/** The key of the reply input: one at a time, under the topic it answers. */
+/** The key of the reply input: one at a time, under the topic or the question it answers. */
 export const REPLY_INPUT = 'topic-reply-input'
 
 // A topic's state as a mark and a color: open ones in the accent, a wait in yellow, done set back.
@@ -33,9 +34,10 @@ const STATE_MARK: Record<Topic['state'], { mark: string; color: string }> = {
 const markOf = (t: Topic) => STATE_MARK[isAnswered(t) ? 'active' : isAwaiting(t) ? 'awaiting' : t.state]
 
 const REPLY_LINE_MAX = 200
-/** The person's last reply on one line, cut: it can be of any length. */
+/** The person's last reply or answer on one line, cut: it can be of any length. */
 const replyLine = (t: Topic) => {
-  const text = t.replies!.at(-1)!.text.replace(/\s+/g, ' ')
+  const last = [...(t.replies ?? []), ...(t.answers ?? [])].reduce((a, r) => (r.at >= a.at ? r : a))
+  const text = last.text.replace(/\s+/g, ' ')
   return text.length > REPLY_LINE_MAX ? `${text.slice(0, REPLY_LINE_MAX - 1)}…` : text
 }
 
@@ -46,7 +48,7 @@ export const topicLineText = (topics: readonly Topic[]): { mark: string; color: 
   const latest = latestTopic(topics)
   if (!latest) return null
   const s = markOf(latest)
-  const step = isAnswered(latest) ? replyLine(latest) : ((isAwaiting(latest) ? latest.asks?.[0]?.step : undefined) ?? latest.next[0])
+  const step = isAnswered(latest) ? replyLine(latest) : ((isAwaiting(latest) ? openAsks(latest)[0]?.step : undefined) ?? latest.next[0])
   const [state, ...outside] = stateWords(latest)
   const detail = [step ? `${state}: ${step}` : state, ...outside].join(' · ')
   const others = topics.filter(t => t !== latest && isOpen(t)).length
@@ -58,12 +60,12 @@ export const topicLineText = (topics: readonly Topic[]): { mark: string; color: 
 // the person takes the mark of an awaiting topic.
 const STEP = { done: '✔', current: '◼', pending: '◻', ask: STATE_MARK.awaiting.mark, reply: '↩' }
 
-type Step = { mark: string; text: string; kind: 'done' | 'current' | 'pending' | 'ask' | 'reply'; question?: string }
+type Step = { mark: string; text: string; kind: 'done' | 'current' | 'pending' | 'ask' | 'reply'; question?: string; answer?: string }
 
-/** A topic's steps, in order: what waits for the person, what they replied, what remains, the first of it under way while the topic is active, then its history. */
+/** A topic's steps, in order: what waits for the person with what they answered, what they replied, what remains, the first of it under way while the topic is active, then its history. */
 export const topicSteps = (t: Topic): Step[] => [
-  ...(t.asks ?? []).map(a => ({ mark: STEP.ask, text: a.step, kind: 'ask' as const, question: a.question })),
-  ...(isAnswered(t) ? t.replies! : []).map(r => ({ mark: STEP.reply, text: r.text, kind: 'reply' as const })),
+  ...(t.asks ?? []).map(a => ({ mark: STEP.ask, text: a.step, kind: 'ask' as const, question: a.question, answer: answerTo(t, a)?.text })),
+  ...(isOpen(t) ? [...(t.replies ?? []), ...strayAnswers(t)] : []).map(r => ({ mark: STEP.reply, text: r.text, kind: 'reply' as const })),
   ...t.next.map((text, i) =>
     i === 0 && t.state === 'active' ? { mark: STEP.current, text, kind: 'current' as const } : { mark: STEP.pending, text, kind: 'pending' as const },
   ),
@@ -75,9 +77,9 @@ export const isFolded = (t: Topic, folded: Readonly<Record<string, boolean>>) =>
 
 const firstOf = (name: string, steps: readonly string[]) => (steps[0] ? `${name}: ${steps[0]}${steps.length > 1 ? ` (+${steps.length - 1})` : ''}` : null)
 
-/** A folded topic's summary, after its heading: the person's last reply, else the first step that waits for them, the next one, and how many are done. */
+/** A folded topic's summary, after its heading: the person's last reply, else the first step that still waits for them, the next one, and how many are done. */
 export const foldedSummary = (t: Topic) =>
-  [isAnswered(t) ? replyLine(t) : firstOf('for you', (t.asks ?? []).map(a => a.step)), firstOf('next', t.next), t.history.length > 0 ? `${t.history.length} done` : null]
+  [isAnswered(t) ? replyLine(t) : firstOf('for you', openAsks(t).map(a => a.step)), firstOf('next', t.next), t.history.length > 0 ? `${t.history.length} done` : null]
     .filter(Boolean)
     .join(' · ')
 
@@ -108,26 +110,39 @@ export const drawLine = ({ Box, Text, Button }: Elements, topics: readonly Topic
 export type ListActs = {
   close: () => void
   fold: (label: string) => void
-  reply: (label: string) => void
-  send: (label: string, text: string) => void
+  /** `ask` null: about the whole topic. */
+  reply: (label: string, ask: TopicAsk | null) => void
+  send: (label: string, ask: TopicAsk | null, text: string) => void
 }
 
 const STEP_COLOR: Record<Step['kind'], string> = { done: DIM, current: BULLET, pending: INK, ask: YELLOW, reply: BULLET }
 
-const drawStep = ({ Box, Text }: Elements, step: Step, key: string) => (
+// `button` and `input` are a question's own, when it has them.
+const drawStep = ({ Box, Text }: Elements, step: Step, key: string, button: unknown, input: unknown) => (
   <Box key={key} flexDirection="row">
     <Box flexShrink={0} width={5}>
       <Text color={STEP_COLOR[step.kind]}>{`  ${step.mark} `}</Text>
     </Box>
     <Box flexGrow={1} flexShrink={1} flexDirection="column">
-      <Text wrap="wrap" color={step.kind === 'done' ? DIM : INK} strikethrough={step.kind === 'done'} bold={step.kind === 'current'}>
-        {step.text}
-      </Text>
+      <Box flexDirection="row" flexWrap="wrap">
+        <Text wrap="wrap" color={step.kind === 'done' ? DIM : INK} strikethrough={step.kind === 'done'} bold={step.kind === 'current'}>
+          {step.text}
+        </Text>
+        {button && <Text>{'  '}</Text>}
+        {button}
+      </Box>
       {step.question !== undefined && (
         <Text wrap="wrap" color={YELLOW}>
           {step.question}
         </Text>
       )}
+      {step.answer !== undefined && (
+        <Text wrap="wrap" color={INK}>
+          <Text color={STEP_COLOR.reply}>{`${STEP.reply} `}</Text>
+          {step.answer}
+        </Text>
+      )}
+      {input}
     </Box>
   </Box>
 )
@@ -138,6 +153,18 @@ const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, 
   const isDone = !isOpen(t)
   const isFoldedNow = isFolded(t, view.folded)
   const summary = isFoldedNow ? foldedSummary(t) : ''
+  const typed = view.replyTo?.label === t.label ? view.replyTo : null
+  // Under its question; under the heading when that one is not drawn: the topic folded, or the question taken away by the agent.
+  const typedAsk = isFoldedNow ? undefined : t.asks?.find(a => a.step === typed?.ask?.step)
+  const input = typed && (
+    <Input
+      key={REPLY_INPUT}
+      autoFocus
+      placeholder={`Your ${typed.ask ? 'answer' : 'reply'} (Esc or empty to cancel)`}
+      submitLabel="send"
+      onSubmit={(v: string) => act.send(t.label, typed.ask, v)}
+    />
+  )
   return (
     <Box key={`topic-${t.label}`} flexDirection="column" marginTop={isFirst ? 0 : 1}>
       <Box flexDirection="row">
@@ -155,18 +182,23 @@ const drawTopic = (els: Elements, t: Topic, view: TopicsView, isFirst: boolean, 
           <Text color={DIM}>{` ${stateWord(t)}${summary ? ` · ${summary}` : ''}`}</Text>
           {!isDone && <Text> </Text>}
           {!isDone && (
-            <Button key={`topic-reply-${t.label}`} plain dimColor onPress={() => act.reply(t.label)}>
+            <Button key={`topic-reply-${t.label}`} plain dimColor onPress={() => act.reply(t.label, null)}>
               ↩ reply
             </Button>
           )}
         </Box>
       </Box>
-      {view.replyTo === t.label && (
-        <Box paddingLeft={2}>
-          <Input key={REPLY_INPUT} autoFocus placeholder="Your reply (Esc or empty to cancel)" submitLabel="send" onSubmit={(v: string) => act.send(t.label, v)} />
-        </Box>
-      )}
-      {!isFoldedNow && topicSteps(t).map((step, i) => drawStep(els, step, `topic-${t.label}-step-${i}`))}
+      {input && !typedAsk && <Box paddingLeft={2}>{input}</Box>}
+      {!isFoldedNow &&
+        topicSteps(t).map((step, i) => {
+          const ask = step.kind === 'ask' ? t.asks![i]! : null
+          const button = ask && step.answer === undefined && (
+            <Button key={`topic-answer-${t.label}-${i}`} plain dimColor onPress={() => act.reply(t.label, ask)}>
+              ↩ answer
+            </Button>
+          )
+          return drawStep(els, step, `topic-${t.label}-step-${i}`, button, ask !== null && ask === typedAsk && input)
+        })}
     </Box>
   )
 }

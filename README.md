@@ -1,6 +1,6 @@
 # topics
 
-A Claude Code mod that keeps a register of the conversation's topics: what is under way, what is done, what remains. You see it in a row above the prompt, and you can reply to a topic from there.
+A Claude Code mod that keeps a register of the conversation's topics: what is under way, what is done, what remains. You see it in a row above the prompt, and you can reply to a topic, or answer one of its questions, from there.
 
 ## Install
 
@@ -25,6 +25,10 @@ Closed, the row shows the latest topic. Select it to open the list. Each topic h
 
 Each open topic has a reply button that opens an input (Esc or an empty reply cancels). The reply is sent as a prompt that starts a turn at once and names the topic it answers. A topic you replied to reads `answered`, with your text, until the agent has read the reply and updated the topic. An update made before that leaves it `answered`. The mod changes nothing else of a topic: the agent updates the register from what you said. A reply that is refused (by another mod, a settings hook or a Stop) is shown in the transcript with its text and the reason, unless what refused it already gave the text back. So is one the session closed on before the agent read it, when you resume the conversation.
 
+### Answering one question
+
+Each question a topic asks has its own answer button. The prompt names the question answered and those that still wait, so the agent knows which is which. The others stay open: the topic reads `awaiting you, 1 of 3 answered`, and `answered` once you have answered them all or replied to the whole topic. An answer is kept and given back as a reply is.
+
 ## Command
 
 `/topics` prints the register as text. It takes no argument.
@@ -39,12 +43,14 @@ For other mods. The `register` and `refusedReply` keys and their shapes are stab
 
 | Key | Content |
 | --- | --- |
-| `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `replies?`, `updatedAt` |
-| `refusedReply` | The last reply that was refused, failed to send or was lost with a closed session, as `{ at, topic, text, reason }`; null once a later reply to that topic goes, or in another conversation |
-| `view` | Whether the list is open, which topics are folded, the topic a reply is typed for |
+| `register` | The topics: `label`, `state`, `history`, `next`, `asks?`, `model`, `effort`, `waitingOn?`, `wait?`, `replies?`, `answers?`, `updatedAt` |
+| `refusedReply` | The last reply that was refused, failed to send or was lost with a closed session, as `{ at, topic, text, answers?, reason }`; null once a later reply to that topic goes, or in another conversation |
+| `view` | Whether the list is open, which topics are folded, the topic or the question a reply is typed for |
 | `conversation` | Whether the agent was told, a pending re-tell, the head of the history used to detect compaction |
 
 `replies` lists the person's replies the agent has yet to take into account, as `{ text, at, readAt }`, `readAt` null until the agent reads it. An open topic that has some is answered, whatever its `state`.
+
+`answers` lists, in the same way, the person's answers to single questions, as `{ step, question, text, at, readAt }`. The question of `asks` with the same `step` is answered, the others still wait; the topic is answered once none waits. The list is empty without any: a topic that has no `answers` at all comes from a version that takes replies to the whole topic only.
 
 `asks` lists the steps that wait for the person, as `{ step, question }`, apart from `next`, which holds the agent's own. `waitingOn` says in words what a `waiting` topic waits on, and `wait` says it by kind:
 
@@ -60,7 +66,7 @@ A `wait` the agent filled wrong is dropped and the words stay. Mods that must st
 
 ## API for other mods
 
-`$.topics.reply({ topic, text })` sends the person's reply to a topic, with the same prompt as the reply button. It answers `false`, and sends nothing, when no open topic has that label or the text is blank. The prompt starts a turn once the session is idle, and the call answers without waiting for it. A prompt refused after that (by another mod, a settings hook or a Stop) shows in the `refusedReply` state.
+`$.topics.reply({ topic, text })` sends the person's reply to a topic, with the same prompt as the reply button. `$.topics.reply({ topic, answers })` answers some of its questions in one prompt, each as `{ step, question, text }`. It answers `false`, and sends nothing, when no open topic has that label or a text is blank. The prompt starts a turn once the session is idle, and the call answers without waiting for it. A prompt refused after that (by another mod, a settings hook or a Stop) shows in the `refusedReply` state, with its `answers` when it had some.
 
 ## Known limits
 
